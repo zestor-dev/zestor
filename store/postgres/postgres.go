@@ -1178,10 +1178,21 @@ func (s *storePG[T]) Delete(ctx context.Context, kind, key string) (bool, T, err
 		return false, zero, err
 	}
 
+	// One statement, so a row removed after we have seen it cannot be reported
+	// as deleted here. RETURNING is empty when nothing was deleted, and the
+	// outbox row is inserted only from that same deleted row.
 	var prevBytes []byte
-	err = tx.QueryRow(ctx,
-		`SELECT value FROM zestor_kv WHERE ns_id=$1 AND kind=$2 AND key=$3`,
-		s.ns, kind, key).Scan(&prevBytes)
+	err = tx.QueryRow(ctx, `
+WITH deleted AS (
+    DELETE FROM zestor_kv
+     WHERE ns_id = $1 AND kind = $2 AND key = $3
+    RETURNING value
+)
+INSERT INTO zestor_outbox(ns_id, kind, key, etype, value)
+SELECT $1, $2, $3, $4, value
+  FROM deleted
+RETURNING value
+`, s.ns, kind, key, string(store.EventTypeDelete)).Scan(&prevBytes)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, zero, nil
@@ -1190,15 +1201,6 @@ func (s *storePG[T]) Delete(ctx context.Context, kind, key string) (bool, T, err
 	}
 	var prev T
 	if err := unmarshalAs(s.codec, prevBytes, &prev); err != nil {
-		return false, zero, err
-	}
-
-	if _, err := tx.Exec(ctx,
-		`DELETE FROM zestor_kv WHERE ns_id=$1 AND kind=$2 AND key=$3`,
-		s.ns, kind, key); err != nil {
-		return false, zero, err
-	}
-	if err := s.appendOutbox(ctx, tx, kind, key, store.EventTypeDelete, prevBytes); err != nil {
 		return false, zero, err
 	}
 

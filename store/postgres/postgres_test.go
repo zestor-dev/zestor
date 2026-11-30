@@ -389,6 +389,161 @@ func TestProtobufPointerRoundTrip(t *testing.T) {
 	}
 }
 
+// A transaction can lock the row, let Delete observe it, then remove the row
+// before Delete's own delete runs. The old two-statement Delete still reported
+// existed=true and appended an outbox row.
+func TestDeleteMissesARowRemovedWhileItWaits(t *testing.T) {
+	ctx := context.Background()
+	ns := nextNamespace()
+	s := newStore[TestData](t, ns)
+	defer s.Close()
+	if _, err := s.Set(ctx, "k", "a", TestData{Name: "gone", Value: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	hold, err := pgx.Connect(ctx, getPostgresConn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Close(ctx)
+	tx, err := hold.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	var locked []byte
+	if err := tx.QueryRow(ctx,
+		`SELECT value FROM zestor_kv WHERE ns_id=$1 AND kind=$2 AND key=$3 FOR UPDATE`,
+		ns, "k", "a").Scan(&locked); err != nil {
+		t.Fatal(err)
+	}
+
+	probe, err := pgx.Connect(ctx, getPostgresConn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close(ctx)
+
+	type result struct {
+		existed bool
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		existed, _, err := s.Delete(ctx, "k", "a")
+		done <- result{existed, err}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var waiting int
+		if err := probe.QueryRow(ctx, `
+SELECT count(*) FROM pg_stat_activity
+ WHERE pid <> pg_backend_pid()
+   AND wait_event_type = 'Lock'
+   AND query ILIKE '%delete%'
+   AND query ILIKE '%zestor_kv%'`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Delete did not block on the row lock")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM zestor_kv WHERE ns_id=$1 AND kind=$2 AND key=$3`,
+		ns, "k", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var got result
+	select {
+	case got = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Delete did not finish after the row was removed")
+	}
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	if got.existed {
+		t.Fatal("Delete reported existed=true after another transaction removed the row")
+	}
+	if _, ok, err := s.Get(ctx, "k", "a"); err != nil || ok {
+		t.Fatalf("Get after the race: ok=%v err=%v, want missing", ok, err)
+	}
+	var deletes int
+	if err := probe.QueryRow(ctx,
+		`SELECT count(*) FROM zestor_outbox WHERE ns_id=$1 AND kind=$2 AND key=$3 AND etype='delete'`,
+		ns, "k", "a").Scan(&deletes); err != nil {
+		t.Fatal(err)
+	}
+	if deletes != 0 {
+		t.Fatalf("outbox delete rows = %d, want 0", deletes)
+	}
+}
+
+func TestConcurrentDeleteReportsExistedOnce(t *testing.T) {
+	ctx := context.Background()
+	ns := nextNamespace()
+	const n = 8
+	stores := make([]store.Store[TestData], n)
+	for i := range stores {
+		stores[i] = newStore[TestData](t, ns)
+		defer stores[i].Close()
+	}
+	if _, err := stores[0].Set(ctx, "k", "a", TestData{Name: "once"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var existed atomic.Int32
+	var wg sync.WaitGroup
+	errCh := make(chan error, n)
+	for _, s := range stores {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, _, err := s.Delete(ctx, "k", "a")
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if ok {
+				existed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+	if got := existed.Load(); got != 1 {
+		t.Fatalf("%d deletes reported existed=true, want 1", got)
+	}
+
+	conn, err := pgx.Connect(ctx, getPostgresConn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var deletes int
+	if err := conn.QueryRow(ctx,
+		`SELECT count(*) FROM zestor_outbox WHERE ns_id=$1 AND kind=$2 AND key=$3 AND etype='delete'`,
+		ns, "k", "a").Scan(&deletes); err != nil {
+		t.Fatal(err)
+	}
+	if deletes != 1 {
+		t.Fatalf("outbox delete rows = %d, want 1", deletes)
+	}
+}
+
 // An older process installs the unversioned trigger, which breaks long keys.
 // Starting a current store removes it and leaves the v2 trigger in place.
 func TestNewReplacesLegacyTrigger(t *testing.T) {
