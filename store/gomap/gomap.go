@@ -474,7 +474,7 @@ func (s *memStore[T]) GetAllPage(ctx context.Context, after *store.PageCursor, l
 	if s.closed {
 		return nil, store.ErrClosed
 	}
-	h := &kindHeap[T]{rows: make([]store.KindValue[T], 0, limit)}
+	h := &kindHeap[T]{rows: make([]store.KindValue[T], 0, min(limit, countEntries(s.kinds)))}
 	for kind, m := range s.kinds {
 		for key, v := range m {
 			if after != nil && !afterCursor(kind, key, *after) {
@@ -498,11 +498,19 @@ func (s *memStore[T]) GetAllPage(ctx context.Context, after *store.PageCursor, l
 	return out, nil
 }
 
+func countEntries[T any](kinds map[string]map[string]T) int {
+	n := 0
+	for _, m := range kinds {
+		n += len(m)
+	}
+	return n
+}
+
 // smallestKeys returns the lowest limit keys of m that are strictly after
 // after, in ascending order. It keeps only that many candidates, so a short
 // page does not allocate a slice of the whole kind.
 func smallestKeys[T any](m map[string]T, after *string, limit int) []string {
-	h := make(maxStrings, 0, limit)
+	h := make(maxStrings, 0, min(limit, len(m)))
 	for k := range m {
 		if after != nil && k <= *after {
 			continue
