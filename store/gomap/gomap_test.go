@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -259,4 +260,91 @@ func TestDumpIsSorted(t *testing.T) {
 	if want := "kind:\n  a: "; !strings.HasPrefix(buf.String(), want) {
 		t.Errorf("Dump() = %q, want it to start with %q", buf.String(), want)
 	}
+}
+
+func TestPageHugeLimitOnSmallStore(t *testing.T) {
+	ctx := context.Background()
+	s := gomap.NewMemStore[storetest.Value](store.StoreOptions[storetest.Value]{})
+	t.Cleanup(func() { _ = s.Close() })
+	p := s.(store.Pager[storetest.Value])
+
+	if _, err := s.Set(ctx, "k", "a", storetest.Value{Name: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Set(ctx, "k", "b", storetest.Value{Name: "b"}); err != nil {
+		t.Fatal(err)
+	}
+
+	const huge = 1 << 20
+	page, err := p.ListPage(ctx, "k", nil, huge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != 2 {
+		t.Fatalf("ListPage len=%d, want 2", len(page))
+	}
+	keys, err := p.KeysPage(ctx, "k", nil, huge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(keys, []string{"a", "b"}) {
+		t.Fatalf("KeysPage = %v, want [a b]", keys)
+	}
+	all, err := p.GetAllPage(ctx, nil, huge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("GetAllPage len=%d, want 2", len(all))
+	}
+}
+
+func TestPageHugeLimitDoesNotReserveLimit(t *testing.T) {
+	ctx := context.Background()
+	s := gomap.NewMemStore[int](store.StoreOptions[int]{})
+	t.Cleanup(func() { _ = s.Close() })
+	p := s.(store.Pager[int])
+
+	const huge = 1 << 20
+	// A limit this large used to reserve a heap of that capacity even when the
+	// store was empty, which allocated tens of megabytes for a zero-length page.
+	check := func(name string, fn func()) {
+		t.Helper()
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		fn()
+		runtime.ReadMemStats(&after)
+		delta := after.TotalAlloc - before.TotalAlloc
+		if delta > 1<<20 {
+			t.Errorf("%s allocated %d bytes for an empty page with limit %d", name, delta, huge)
+		}
+	}
+	check("ListPage", func() {
+		got, err := p.ListPage(ctx, "k", nil, huge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("ListPage len=%d, want 0", len(got))
+		}
+	})
+	check("KeysPage", func() {
+		got, err := p.KeysPage(ctx, "k", nil, huge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("KeysPage len=%d, want 0", len(got))
+		}
+	})
+	check("GetAllPage", func() {
+		got, err := p.GetAllPage(ctx, nil, huge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("GetAllPage len=%d, want 0", len(got))
+		}
+	})
 }
