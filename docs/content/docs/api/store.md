@@ -44,6 +44,8 @@ type Writer[T any] interface {
 }
 ```
 
+`SetFn` must leave its argument and every value reachable from it unchanged. Copy nested slices, maps, and pointers before editing them. A struct assignment copies a slice header and still shares the backing array. On `gomap`, the callback receives the stored value itself, so an in-place edit mutates the store even when the callback returns an error or validation rejects the result.
+
 ### Watcher[T any]
 
 Watch access to the store.

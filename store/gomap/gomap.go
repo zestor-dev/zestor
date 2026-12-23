@@ -88,6 +88,8 @@ func (s *memStore[T]) Get(ctx context.Context, kind, key string) (T, bool, error
 	}
 	m := s.kinds[kind]
 	v, ok := m[key]
+	// v is a shallow copy of the stored value. If T contains a pointer, slice,
+	// or map, the caller shares that data with the store and with watchers.
 	return v, ok, nil
 }
 
@@ -295,7 +297,8 @@ func (s *memStore[T]) SetFn(ctx context.Context, kind, key string, fn func(v T) 
 		return false, store.ErrKeyNotFound
 	}
 	// fn runs under the write lock, which is what makes read-modify-write
-	// atomic. Documented on store.Writer: fn must not call back into the store.
+	// atomic. prev is the stored value: fn must copy nested data before
+	// changing it, and must not call back into the store.
 	value, err := fn(prev)
 	if err != nil {
 		return false, err
