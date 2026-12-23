@@ -3,6 +3,8 @@ package gomap_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -104,6 +106,140 @@ func TestMissingKindIsNotMaterialized(t *testing.T) {
 	}
 	if len(all) != 0 {
 		t.Errorf("GetAll reports %d kinds after only reads and misses, want 0: %v", len(all), all)
+	}
+}
+
+type target struct {
+	Addresses []string
+}
+
+type counter struct {
+	N int
+}
+
+// SetFn must copy nested data before changing it. A successful copy leaves the
+// original backing array alone, stores the new value, and emits one update.
+func TestSetFnCopyPreservesNestedSlice(t *testing.T) {
+	ctx := context.Background()
+	s := gomap.NewMemStore[target](store.StoreOptions[target]{})
+	t.Cleanup(func() { _ = s.Close() })
+
+	addrs := make([]string, 1, 4)
+	addrs[0] = "a"
+	if _, err := s.Set(ctx, "targets", "k", target{Addresses: addrs}); err != nil {
+		t.Fatal(err)
+	}
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch, err := s.Watch(watchCtx, "targets")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := s.SetFn(ctx, "targets", "k", func(prev target) (target, error) {
+		next := prev
+		next.Addresses = append(slices.Clone(prev.Addresses), "b")
+		return next, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("SetFn reported changed=false")
+	}
+	if !slices.Equal(addrs, []string{"a"}) {
+		t.Fatalf("original backing array = %v, want [a]", addrs)
+	}
+	got, ok, err := s.Get(ctx, "targets", "k")
+	if err != nil || !ok {
+		t.Fatalf("Get: ok=%v err=%v", ok, err)
+	}
+	if !slices.Equal(got.Addresses, []string{"a", "b"}) {
+		t.Fatalf("stored addresses = %v, want [a b]", got.Addresses)
+	}
+
+	select {
+	case ev := <-ch:
+		if ev.EventType != store.EventTypeUpdate || ev.Name != "k" {
+			t.Fatalf("event = %+v, want update of k", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing update event")
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("extra event %+v", ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// A copied nested value stays unchanged when validation rejects the write.
+func TestSetFnCopySurvivesValidationRejection(t *testing.T) {
+	ctx := context.Background()
+	s := gomap.NewMemStore[target](store.StoreOptions[target]{
+		ValidateFns: map[string]store.ValidateFunc[target]{
+			"targets": func(v target) error {
+				for _, addr := range v.Addresses {
+					if addr == "" {
+						return errors.New("empty address")
+					}
+				}
+				return nil
+			},
+		},
+	})
+	t.Cleanup(func() { _ = s.Close() })
+
+	if _, err := s.Set(ctx, "targets", "k", target{Addresses: []string{"a"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.SetFn(ctx, "targets", "k", func(prev target) (target, error) {
+		next := prev
+		next.Addresses = append(slices.Clone(prev.Addresses), "")
+		return next, nil
+	})
+	if err == nil {
+		t.Fatal("expected validation error")
+	}
+	got, _, err := s.Get(ctx, "targets", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Addresses, []string{"a"}) {
+		t.Fatalf("stored addresses = %v after rejected SetFn, want [a]", got.Addresses)
+	}
+}
+
+func TestSetFnCopyPointer(t *testing.T) {
+	ctx := context.Background()
+	s := gomap.NewMemStore[*counter](store.StoreOptions[*counter]{})
+	t.Cleanup(func() { _ = s.Close() })
+
+	orig := &counter{N: 1}
+	if _, err := s.Set(ctx, "k", "a", orig); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := s.SetFn(ctx, "k", "a", func(prev *counter) (*counter, error) {
+		next := *prev
+		next.N++
+		return &next, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("SetFn reported changed=false")
+	}
+	if orig.N != 1 {
+		t.Fatalf("original pointer N=%d, want 1", orig.N)
+	}
+	got, _, err := s.Get(ctx, "k", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.N != 2 {
+		t.Fatalf("stored N=%d, want 2", got.N)
 	}
 }
 

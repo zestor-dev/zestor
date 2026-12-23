@@ -151,11 +151,44 @@ for i := 0; i < 100; i++ {
 wg.Wait()
 ```
 
+## Value ownership
+
+`gomap` stores `T` directly. A struct assignment copies the top-level value, including a slice header, map header, or pointer. Nested data is shared:
+
+- `Set` keeps the caller's slices, maps, and pointers
+- `Get`, `List`, `Values`, `GetAll`, and watch `Object` return that same nested data
+- `SetFn` passes the stored value to the callback
+
+Do not mutate a value after handing it to the store, and do not mutate a value the store returned. `SetFn` must leave its argument and everything reachable from it unchanged. Copy nested data before editing it:
+
+```go
+import (
+    "context"
+    "slices"
+
+    "github.com/zestor-dev/zestor/store"
+)
+
+type Target struct {
+    Addresses []string
+}
+
+func addAddress(ctx context.Context, s store.Writer[Target], key, addr string) (bool, error) {
+    return s.SetFn(ctx, "targets", key, func(prev Target) (Target, error) {
+        next := prev
+        next.Addresses = append(slices.Clone(prev.Addresses), addr)
+        return next, nil
+    })
+}
+```
+
+`maps.Clone` and `slices.Clone` are shallow. Mutable elements need their own copies. For a pointer, copy the struct and each nested value being changed.
+
 ## Memory Considerations
 
 Data is stored directly in memory:
 - No serialization overhead
-- Values are stored by value (copied on write)
+- The top-level `T` is copied on write; nested pointers, slices, and maps are shared
 - Large datasets consume proportional memory
 - No automatic eviction (implement manually if needed)
 

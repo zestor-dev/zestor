@@ -75,6 +75,13 @@ type Writer[T any] interface {
 	// whether the stored value actually changed: false means either fn returned
 	// a value equal to the previous one, or an error occurred.
 	//
+	// fn must leave v and every value reachable from it unchanged. Copy nested
+	// slices, maps, and pointers before editing them. A struct assignment copies
+	// a slice header and still shares the backing array; use slices.Clone or an
+	// equivalent deep copy for the data fn will change. On gomap, v is the
+	// stored value itself, so an in-place edit mutates the store even when fn
+	// returns an error or validation rejects the result.
+	//
 	// fn runs while the store's write lock is held. It must not call back into
 	// the store; doing so deadlocks.
 	SetFn(ctx context.Context, kind, key string, fn func(v T) (T, error)) (changed bool, err error)

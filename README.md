@@ -171,7 +171,7 @@ All methods take a `context.Context` as their first argument.
 |--------|-------------|
 | `Set(ctx, kind, key, value)` | Write a value; returns `SetCreated` / `SetUpdated` / `SetUnchanged` |
 | `SetMany(ctx, kind, values)` | Bulk write (merges; leaves absent keys alone, skips unchanged ones) |
-| `SetFn(ctx, kind, key, fn)` | Atomically update a value using a transform function |
+| `SetFn(ctx, kind, key, fn)` | Atomically update a value using a transform function. `fn` must leave the previous value and nested data unchanged; copy before editing |
 | `Delete(ctx, kind, key)` | Delete a value |
 
 ### Watch
