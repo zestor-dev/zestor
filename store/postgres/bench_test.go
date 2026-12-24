@@ -12,9 +12,13 @@ import (
 
 const benchKindSize = 10_000
 
-// benchStore seeds the kind with SQL. Seeding through SetMany would time the
-// bulk-write path we want the benchmark itself to measure.
 func benchStore(b *testing.B) store.Store[TestData] {
+	return benchStoreN(b, benchKindSize, 5)
+}
+
+// benchStoreN seeds the kind with SQL. Seeding through SetMany would time the
+// bulk-write path we want the benchmark itself to measure.
+func benchStoreN(b *testing.B, n, width int) store.Store[TestData] {
 	b.Helper()
 	ns := nextNamespace()
 	s := newStore[TestData](b, ns)
@@ -28,9 +32,9 @@ func benchStore(b *testing.B) store.Store[TestData] {
 	defer conn.Close(ctx)
 	_, err = conn.Exec(ctx, `
 INSERT INTO zestor_kv(ns_id, kind, key, value)
-SELECT $1, 'k', 'k' || lpad(i::text, 5, '0'),
+SELECT $1, 'k', 'k' || lpad(i::text, $3, '0'),
        convert_to('{"name":"s","value":0}', 'UTF8')
-  FROM generate_series(0, $2) AS i`, ns, benchKindSize-1)
+  FROM generate_series(0, $2) AS i`, ns, n-1, width)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -125,6 +129,59 @@ func BenchmarkListPages10k(b *testing.B) {
 		}
 		if n != benchKindSize {
 			b.Fatalf("paged List len = %d, want %d", n, benchKindSize)
+		}
+	}
+}
+
+// BenchmarkListPage100At100k reads 100 entries from the middle of a 100,000-key
+// kind, the same page the gomap compare benchmark times.
+func BenchmarkListPage100At100k(b *testing.B) {
+	const n = 100_000
+	s := benchStoreN(b, n, 6)
+	p := s.(store.Pager[TestData])
+	ctx := context.Background()
+	after := fmt.Sprintf("k%06d", n/2)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		got, err := p.ListPage(ctx, "k", &after, 100)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(got) != 100 {
+			b.Fatalf("ListPage len = %d, want 100", len(got))
+		}
+	}
+}
+
+// BenchmarkListPages100k reads a 100,000-key kind as pages of 500.
+func BenchmarkListPages100k(b *testing.B) {
+	const (
+		n    = 100_000
+		page = 500
+	)
+	s := benchStoreN(b, n, 6)
+	p := s.(store.Pager[TestData])
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		var after *string
+		got := 0
+		for {
+			rows, err := p.ListPage(ctx, "k", after, page)
+			if err != nil {
+				b.Fatal(err)
+			}
+			got += len(rows)
+			if len(rows) < page {
+				break
+			}
+			last := rows[len(rows)-1].Key
+			after = &last
+		}
+		if got != n {
+			b.Fatalf("paged List len = %d, want %d", got, n)
 		}
 	}
 }

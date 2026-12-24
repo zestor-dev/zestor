@@ -1,8 +1,14 @@
 .PHONY: test test-all test-root test-codec test-remote test-remote-backends integration-test test-sqlite test-postgres \
-	test-postgres-docker postgres-up postgres-down postgres-logs proto
+	test-postgres-docker postgres-up postgres-down postgres-logs proto \
+	bench bench-gomap bench-sqlite bench-postgres bench-remote
 
 GO ?= go
 BIN := $(CURDIR)/.bin
+
+# Benchmarks. BENCH is a Go benchmark pattern, BENCHTIME is passed to -benchtime.
+# Postgres must already be listening, as for test-postgres.
+BENCH ?= .
+BENCHTIME ?= 1s
 
 test: test-root test-codec test-remote
 	@echo "note: this does not run the SQLite or Postgres modules."
@@ -57,3 +63,17 @@ postgres-down:
 
 postgres-logs:
 	docker compose logs -f postgres
+
+bench: bench-gomap bench-sqlite bench-remote bench-postgres
+
+bench-gomap:
+	cd store/gomap && $(GO) test -run '^$$' -bench='$(BENCH)' -benchmem -benchtime=$(BENCHTIME)
+
+bench-sqlite:
+	cd store/sqlite && $(GO) test -run '^$$' -bench='$(BENCH)' -benchmem -benchtime=$(BENCHTIME)
+
+bench-remote:
+	cd remote && $(GO) test -run '^$$' -bench='$(BENCH)' -benchmem -benchtime=$(BENCHTIME)
+
+bench-postgres:
+	cd store/postgres && POSTGRES_REQUIRE=1 $(GO) test -run '^$$' -bench='$(BENCH)' -benchmem -benchtime=$(BENCHTIME)
