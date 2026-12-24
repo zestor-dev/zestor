@@ -161,6 +161,56 @@ func TestIndexedWritePathKeepsPagesInOrder(t *testing.T) {
 	}
 }
 
+func TestIndexedSetManyPanicCompareDoesNotHideKeys(t *testing.T) {
+	ctx := context.Background()
+	s := gomap.NewIndexedMemStore[storetest.Value](store.StoreOptions[storetest.Value]{
+		CompareFn: func(_, next storetest.Value) bool {
+			if next.N < 0 {
+				panic("compare")
+			}
+			return false
+		},
+	})
+	t.Cleanup(func() { _ = s.Close() })
+	for _, key := range []string{"a", "b", "d"} {
+		if _, err := s.Set(ctx, "k", key, storetest.Value{Name: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected CompareFn to panic")
+			}
+		}()
+		_ = s.SetMany(ctx, "k", map[string]storetest.Value{
+			"a": {Name: "a2", N: 1},
+			"c": {Name: "c", N: 1},
+			"d": {Name: "d", N: -1},
+		})
+	}()
+
+	p := s.(store.Pager[storetest.Value])
+	keys, err := p.KeysPage(ctx, "k", nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(keys, []string{"a", "b", "d"}) {
+		t.Fatalf("KeysPage = %v, want [a b d]", keys)
+	}
+	if _, ok, err := s.Get(ctx, "k", "c"); err != nil || ok {
+		t.Fatalf("Get c: ok=%v err=%v, want missing", ok, err)
+	}
+	got, _, err := s.Get(ctx, "k", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "a" {
+		t.Fatalf("a = %+v, want unchanged", got)
+	}
+}
+
 func TestIndexedRejectedWriteDoesNotIndexKey(t *testing.T) {
 	ctx := context.Background()
 	s := gomap.NewIndexedMemStore[storetest.Value](store.StoreOptions[storetest.Value]{
