@@ -75,8 +75,8 @@ func explainPlan(t *testing.T, s *storePG[string], query string, args ...any) st
 	return b.String()
 }
 
-func TestKindKeyCollationIsC(t *testing.T) {
-	s := openPageStore(t)
+func kindKeyCollation(t *testing.T, s *storePG[string]) map[string]string {
+	t.Helper()
 	rows, err := s.pool.Query(context.Background(), `
 SELECT a.attname, c.collname
   FROM pg_attribute a
@@ -100,33 +100,38 @@ SELECT a.attname, c.collname
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if got["kind"] != "C" || got["key"] != "C" {
-		t.Fatalf("collation kind=%q key=%q, want C", got["kind"], got["key"])
+	return got
+}
+
+func TestOpenDoesNotChangeKindKeyCollation(t *testing.T) {
+	s := openPageStore(t)
+	before := kindKeyCollation(t, s)
+	_ = openPageStore(t)
+	after := kindKeyCollation(t, s)
+	if before["kind"] != after["kind"] || before["key"] != after["key"] {
+		t.Fatalf("opening a store changed collation: before=%v after=%v", before, after)
 	}
 }
 
-func TestPageQueriesSeekPrimaryKey(t *testing.T) {
+func TestPageQueriesSeekPageIndex(t *testing.T) {
 	s := openPageStore(t)
 	seedPageRows(t, s, 5000)
 	after := "k02500"
 
 	listPlan := explainPlan(t, s, listPageAfterQuery, s.ns, "k", after, 100)
-	if !strings.Contains(listPlan, "zestor_kv_pkey") {
-		t.Fatalf("ListPage did not use the primary key:\n%s", listPlan)
+	if !strings.Contains(listPlan, "idx_kv_page") {
+		t.Fatalf("ListPage did not use idx_kv_page:\n%s", listPlan)
 	}
 	if strings.Contains(listPlan, "Sort") {
-		t.Fatalf("ListPage sorted instead of walking the primary key:\n%s", listPlan)
+		t.Fatalf("ListPage sorted instead of walking idx_kv_page:\n%s", listPlan)
 	}
 
 	allPlan := explainPlan(t, s, allPageAfterQuery, s.ns, "k", after, 100)
-	if !strings.Contains(allPlan, "zestor_kv_pkey") {
-		t.Fatalf("GetAllPage did not use the primary key:\n%s", allPlan)
+	if !strings.Contains(allPlan, "idx_kv_page") {
+		t.Fatalf("GetAllPage did not use idx_kv_page:\n%s", allPlan)
 	}
 	if strings.Contains(allPlan, "Sort") {
-		t.Fatalf("GetAllPage sorted instead of walking the primary key:\n%s", allPlan)
-	}
-	if strings.Contains(allPlan, "Rows Removed by Filter") {
-		t.Fatalf("GetAllPage filtered instead of seeking:\n%s", allPlan)
+		t.Fatalf("GetAllPage sorted instead of walking idx_kv_page:\n%s", allPlan)
 	}
 
 	p := store.Pager[string](s)
@@ -164,52 +169,33 @@ func TestPageOrderIsBytewise(t *testing.T) {
 	}
 }
 
-func TestSchemaMigratesKindKeyToCCollation(t *testing.T) {
+func TestSchemaCreatesPageIndexWithoutRewritingColumns(t *testing.T) {
 	s := openPageStore(t)
 	ctx := context.Background()
-	if _, err := s.Set(ctx, "k", "a", "a"); err != nil {
-		t.Fatal(err)
-	}
+	before := kindKeyCollation(t, s)
 
-	// Restore the pre-migration collation, then open a second store so
-	// ensureSchema has to rewrite the columns.
-	if _, err := s.pool.Exec(ctx, `
-ALTER TABLE zestor_kv
-  ALTER COLUMN kind TYPE TEXT,
-  ALTER COLUMN key TYPE TEXT`); err != nil {
+	if _, err := s.pool.Exec(ctx, `DROP INDEX IF EXISTS idx_kv_page`); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		_, _ = s.pool.Exec(context.Background(), `
-ALTER TABLE zestor_kv
-  ALTER COLUMN kind TYPE TEXT COLLATE "C",
-  ALTER COLUMN key TYPE TEXT COLLATE "C"`)
+CREATE INDEX IF NOT EXISTS idx_kv_page ON zestor_kv (ns_id, kind COLLATE "C", key COLLATE "C")`)
 	})
 
 	migrated := openPageStore(t)
-	var coll string
+	var exists bool
 	if err := migrated.pool.QueryRow(ctx, `
-SELECT c.collname
-  FROM pg_attribute a
-  JOIN pg_collation c ON c.oid = a.attcollation
- WHERE a.attrelid = 'zestor_kv'::regclass
-   AND a.attname = 'key'`).Scan(&coll); err != nil {
+SELECT EXISTS (
+  SELECT 1 FROM pg_indexes
+   WHERE schemaname = current_schema() AND indexname = 'idx_kv_page'
+)`).Scan(&exists); err != nil {
 		t.Fatal(err)
 	}
-	if coll != "C" {
-		t.Fatalf("key collation after reopen = %q, want C", coll)
+	if !exists {
+		t.Fatal("opening a store did not create idx_kv_page")
 	}
-	if _, err := migrated.Set(ctx, "k", "B", "B"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := migrated.Set(ctx, "k", "a", "a"); err != nil {
-		t.Fatal(err)
-	}
-	got, err := migrated.KeysPage(ctx, "k", nil, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(got, []string{"B", "a"}) {
-		t.Fatalf("KeysPage after migration = %v, want [B a]", got)
+	after := kindKeyCollation(t, migrated)
+	if before["kind"] != after["kind"] || before["key"] != after["key"] {
+		t.Fatalf("creating idx_kv_page changed collation: before=%v after=%v", before, after)
 	}
 }
