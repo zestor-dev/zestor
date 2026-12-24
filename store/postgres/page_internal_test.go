@@ -2,9 +2,11 @@ package postgres
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -169,33 +171,136 @@ func TestPageOrderIsBytewise(t *testing.T) {
 	}
 }
 
-func TestSchemaCreatesPageIndexWithoutRewritingColumns(t *testing.T) {
-	s := openPageStore(t)
-	ctx := context.Background()
-	before := kindKeyCollation(t, s)
+func pageIndexValid(t *testing.T, s *storePG[string]) bool {
+	t.Helper()
+	var valid *bool
+	if err := s.pool.QueryRow(context.Background(), `
+SELECT (SELECT indisvalid FROM pg_catalog.pg_index
+         WHERE indexrelid = to_regclass('idx_kv_page'))`).Scan(&valid); err != nil {
+		t.Fatal(err)
+	}
+	return valid != nil && *valid
+}
 
-	if _, err := s.pool.Exec(ctx, `DROP INDEX IF EXISTS idx_kv_page`); err != nil {
+func dropPageIndex(t *testing.T, s *storePG[string]) {
+	t.Helper()
+	if _, err := s.pool.Exec(context.Background(), `DROP INDEX IF EXISTS idx_kv_page`); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		_, _ = s.pool.Exec(context.Background(), `
 CREATE INDEX IF NOT EXISTS idx_kv_page ON zestor_kv (ns_id, kind COLLATE "C", key COLLATE "C")`)
 	})
+}
+
+func TestSchemaCreatesPageIndexWithoutRewritingColumns(t *testing.T) {
+	s := openPageStore(t)
+	before := kindKeyCollation(t, s)
+	dropPageIndex(t, s)
 
 	migrated := openPageStore(t)
-	var exists bool
-	if err := migrated.pool.QueryRow(ctx, `
-SELECT EXISTS (
-  SELECT 1 FROM pg_indexes
-   WHERE schemaname = current_schema() AND indexname = 'idx_kv_page'
-)`).Scan(&exists); err != nil {
-		t.Fatal(err)
-	}
-	if !exists {
-		t.Fatal("opening a store did not create idx_kv_page")
+	if !pageIndexValid(t, migrated) {
+		t.Fatal("opening a store did not create a valid idx_kv_page")
 	}
 	after := kindKeyCollation(t, migrated)
 	if before["kind"] != after["kind"] || before["key"] != after["key"] {
 		t.Fatalf("creating idx_kv_page changed collation: before=%v after=%v", before, after)
+	}
+}
+
+func TestOpenRebuildsInvalidPageIndex(t *testing.T) {
+	s := openPageStore(t)
+	ctx := context.Background()
+	if _, err := s.pool.Exec(ctx, `
+UPDATE pg_catalog.pg_index
+   SET indisvalid = false
+ WHERE indexrelid = 'idx_kv_page'::regclass`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.pool.Exec(context.Background(), `DROP INDEX IF EXISTS idx_kv_page`)
+		_, _ = s.pool.Exec(context.Background(), `
+CREATE INDEX IF NOT EXISTS idx_kv_page ON zestor_kv (ns_id, kind COLLATE "C", key COLLATE "C")`)
+	})
+	if pageIndexValid(t, s) {
+		t.Fatal("idx_kv_page stayed valid after indisvalid was cleared")
+	}
+
+	migrated := openPageStore(t)
+	if !pageIndexValid(t, migrated) {
+		t.Fatal("opening a store did not rebuild an invalid idx_kv_page")
+	}
+}
+
+func TestConcurrentOpenCreatesPageIndex(t *testing.T) {
+	s := openPageStore(t)
+	dropPageIndex(t, s)
+
+	errCh := make(chan error, 2)
+	var ns atomic.Int64
+	ns.Store(time.Now().UnixNano())
+	for range 2 {
+		go func() {
+			st, err := New[string](context.Background(), Options{
+				ConnString: postgresTestConn(),
+				Codec:      &codec.JSON{},
+				Namespace:  ns.Add(1),
+				Timeout:    30 * time.Second,
+			})
+			if st != nil {
+				_ = st.Close()
+			}
+			errCh <- err
+		}()
+	}
+	for range 2 {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent open: %v", err)
+		}
+	}
+	if !pageIndexValid(t, s) {
+		t.Fatal("concurrent open left idx_kv_page missing or invalid")
+	}
+}
+
+func TestWritesContinueWhilePageIndexBuilds(t *testing.T) {
+	s := openPageStore(t)
+	ctx := context.Background()
+	seedPageRows(t, s, 20000)
+	dropPageIndex(t, s)
+
+	errCh := make(chan error, 1)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		n := 0
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			n++
+			if _, err := s.Set(ctx, "k", "live", fmt.Sprintf("%d", n)); err != nil {
+				select {
+				case errCh <- err:
+				default:
+				}
+				return
+			}
+		}
+	}()
+
+	opened := openPageStore(t)
+	close(stop)
+	<-done
+	if !pageIndexValid(t, opened) {
+		t.Fatal("opening a store did not create a valid idx_kv_page")
+	}
+	select {
+	case err := <-errCh:
+		t.Fatalf("write failed while idx_kv_page was building: %v", err)
+	default:
 	}
 }
