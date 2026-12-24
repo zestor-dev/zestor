@@ -278,23 +278,43 @@ func (s *memStore[T]) SetMany(ctx context.Context, kind string, values map[strin
 	}
 	s.ensureKind(kind)
 
-	// Apply in key order so the event stream is deterministic across runs.
-	evs := make([]*store.Event[T], 0, len(values))
-	for _, k := range slices.Sorted(maps.Keys(values)) {
+	// Compare every key before writing any of them. A panicking CompareFn
+	// would otherwise leave new keys in the map and out of the page index.
+	type pending struct {
+		key     string
+		value   T
+		existed bool
+	}
+	keys := slices.Sorted(maps.Keys(values))
+	changes := make([]pending, 0, len(keys))
+	for _, k := range keys {
 		v := values[k]
 		prev, existed := s.kinds[kind][k]
 		if existed && s.compareFn(prev, v) {
 			continue
 		}
+		changes = append(changes, pending{key: k, value: v, existed: existed})
+	}
+
+	// Apply in key order so the event stream is deterministic across runs.
+	evs := make([]*store.Event[T], 0, len(changes))
+	var created []string
+	if s.indexed {
+		created = make([]string, 0, len(changes))
+	}
+	for _, ch := range changes {
 		evType := store.EventTypeUpdate
-		if !existed {
+		if !ch.existed {
 			evType = store.EventTypeCreate
+			if s.indexed {
+				created = append(created, ch.key)
+			}
 		}
-		s.kinds[kind][k] = v
-		if !existed {
-			s.indexInsert(kind, k)
-		}
-		evs = append(evs, &store.Event[T]{Kind: kind, Name: k, EventType: evType, Object: v})
+		s.kinds[kind][ch.key] = ch.value
+		evs = append(evs, &store.Event[T]{Kind: kind, Name: ch.key, EventType: evType, Object: ch.value})
+	}
+	if len(created) > 0 {
+		s.order[kind].insertMany(created)
 	}
 
 	s.hub.Publish(kind, evs...)

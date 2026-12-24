@@ -15,6 +15,30 @@ func TestKindIndexInsertKeepsOrderAndIgnoresDuplicate(t *testing.T) {
 	}
 }
 
+func TestKindIndexInsertManyMergesSortedKeys(t *testing.T) {
+	idx := kindIndex{keys: []string{"b", "d"}}
+	idx.insertMany([]string{"a", "c", "d", "e"})
+	if !slices.Equal(idx.keys, []string{"a", "b", "c", "d", "e"}) {
+		t.Fatalf("keys = %#v, want [a b c d e]", idx.keys)
+	}
+	idx.insertMany(nil)
+	if !slices.Equal(idx.keys, []string{"a", "b", "c", "d", "e"}) {
+		t.Fatalf("empty insertMany changed keys: %#v", idx.keys)
+	}
+
+	var empty kindIndex
+	empty.insertMany([]string{"y", "z"})
+	if !slices.Equal(empty.keys, []string{"y", "z"}) {
+		t.Fatalf("insertMany into empty = %#v", empty.keys)
+	}
+
+	tail := kindIndex{keys: []string{"a", "b"}}
+	tail.insertMany([]string{"c", "d"})
+	if !slices.Equal(tail.keys, []string{"a", "b", "c", "d"}) {
+		t.Fatalf("append merge = %#v, want [a b c d]", tail.keys)
+	}
+}
+
 func TestKindIndexDeleteMissingIsNoop(t *testing.T) {
 	idx := kindIndex{keys: []string{"a", "c"}}
 	idx.delete("b")
