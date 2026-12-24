@@ -280,6 +280,7 @@ func (s *memStore[T]) SetMany(ctx context.Context, kind string, values map[strin
 
 	// Apply in key order so the event stream is deterministic across runs.
 	evs := make([]*store.Event[T], 0, len(values))
+	var created []string
 	for _, k := range slices.Sorted(maps.Keys(values)) {
 		v := values[k]
 		prev, existed := s.kinds[kind][k]
@@ -292,9 +293,12 @@ func (s *memStore[T]) SetMany(ctx context.Context, kind string, values map[strin
 		}
 		s.kinds[kind][k] = v
 		if !existed {
-			s.indexInsert(kind, k)
+			created = append(created, k)
 		}
 		evs = append(evs, &store.Event[T]{Kind: kind, Name: k, EventType: evType, Object: v})
+	}
+	if s.indexed && len(created) > 0 {
+		s.order[kind].insertMany(created)
 	}
 
 	s.hub.Publish(kind, evs...)
