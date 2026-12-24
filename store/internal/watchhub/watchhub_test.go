@@ -14,28 +14,93 @@ func ev(n int) *store.Event[int] {
 	return &store.Event[int]{Kind: "k", Name: strconv.Itoa(n), EventType: store.EventTypeCreate, Object: n}
 }
 
-// A batch already taken for delivery counts toward the cap. One more live event
+// A send already in progress counts toward the cap. One more live event
 // overflows the watch instead of filling a second queue.
 func TestInFlightCountsTowardCapacity(t *testing.T) {
-	s := &sub[int]{
-		kind:     "k",
-		capacity: 4,
-		ch:       make(chan *store.Event[int], 1),
-		notify:   make(chan struct{}, 1),
-		stop:     make(chan struct{}),
-		inflight: 4,
-	}
-	s.enqueue(ev(99))
-	if !s.overflowed || len(s.pending) != 0 {
-		t.Fatalf("overflowed=%v pending=%d, want the in-flight batch to fill the cap", s.overflowed, len(s.pending))
-	}
+	h := New[int]()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer h.Close()
 
-	// With nothing in flight the same event is accepted.
-	s.overflowed = false
-	s.inflight = 0
-	s.enqueue(ev(1))
-	if s.overflowed || len(s.pending) != 1 {
-		t.Fatalf("overflowed=%v pending=%d, want the event queued", s.overflowed, len(s.pending))
+	ch, err := h.Subscribe(ctx, "k", &store.WatchCfg[int]{BufferSize: 1}, Hooks[int]{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Publish("k", ev(1))
+	// Do not read: event 1 occupies the delivery channel, and the next live
+	// events fill the buffer and then overflow.
+	h.Publish("k", ev(2), ev(3), ev(4))
+
+	var data int
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case got, ok := <-ch:
+			if !ok {
+				t.Fatal("channel closed without overflow")
+			}
+			if got.Err != nil {
+				if !errors.Is(got.Err, store.ErrWatchOverflow) {
+					t.Fatalf("terminal err=%v, want overflow", got.Err)
+				}
+				if data == 0 {
+					t.Fatal("overflow delivered no data events")
+				}
+				return
+			}
+			data++
+		case <-deadline:
+			t.Fatal("slow consumer never overflowed")
+		}
+	}
+}
+
+// A consumer that has read every event is not behind. Publishing the next
+// event immediately after those reads must not overflow the watch.
+func TestCaughtUpConsumerDoesNotOverflow(t *testing.T) {
+	const trials = 2000
+	for i := 0; i < trials; i++ {
+		h := New[int]()
+		ctx, cancel := context.WithCancel(context.Background())
+		ch, err := h.Subscribe(ctx, "k", &store.WatchCfg[int]{BufferSize: 1}, Hooks[int]{})
+		if err != nil {
+			cancel()
+			h.Close()
+			t.Fatal(err)
+		}
+		h.Publish("k", ev(1))
+		deadline := time.Now().Add(time.Second)
+		for len(ch) == 0 && time.Now().Before(deadline) {
+			time.Sleep(0)
+		}
+		h.Publish("k", ev(2))
+		got1, ok := <-ch
+		if !ok || got1.Err != nil || got1.Object != 1 {
+			cancel()
+			h.Close()
+			t.Fatalf("trial %d event 1: ok=%v got=%+v", i, ok, got1)
+		}
+		got2, ok := <-ch
+		if !ok || got2.Err != nil || got2.Object != 2 {
+			cancel()
+			h.Close()
+			t.Fatalf("trial %d event 2: ok=%v got=%+v", i, ok, got2)
+		}
+		h.Publish("k", ev(3))
+		select {
+		case got3, ok := <-ch:
+			if !ok || got3.Err != nil || got3.Object != 3 {
+				cancel()
+				h.Close()
+				t.Fatalf("trial %d event 3: ok=%v got=%+v", i, ok, got3)
+			}
+		case <-time.After(time.Second):
+			cancel()
+			h.Close()
+			t.Fatalf("trial %d: event 3 was not delivered", i)
+		}
+		cancel()
+		h.Close()
 	}
 }
 

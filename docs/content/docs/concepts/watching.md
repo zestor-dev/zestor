@@ -64,6 +64,8 @@ type Event[T any] struct {
 }
 ```
 
+The event is read-only. Subscribers of the same write share it, so changing `Name`, `EventType`, `Replay`, or `Object` is visible to the others.
+
 `gomap` and `sqlite` put the writer's value in `Object`. If `T` contains a slice, map, or pointer, that aliases the writer's data, so don't mutate it. `postgres` delivers the value decoded from storage.
 
 ## Watch Options
@@ -225,7 +227,9 @@ for event := range ch {
 
 This is the one case worth designing for. A store that silently dropped events
 would leave your replica quietly wrong forever; instead you are told, and the
-correct response is to re-`List` and re-`Watch`.
+correct response is to start a fresh watch with `WithInitialReplay` and rebuild
+into an empty map, so deleted keys disappear. A separate `List` followed by
+`Watch` can miss a write that lands between those two calls.
 
 Event type filters never suppress the terminal event — a consumer that filtered
 it away could not learn that its view had become incomplete.
@@ -270,7 +274,7 @@ func mirror(ctx context.Context, s store.Store[User], apply func(map[string]User
     state := make(map[string]User)
     for event := range ch {
         if event.Err != nil {
-            return event.Err // ErrWatchOverflow: re-list and re-watch
+            return event.Err // ErrWatchOverflow: rebuild with a fresh replay watch
         }
         switch event.EventType {
         case store.EventTypeCreate, store.EventTypeUpdate:

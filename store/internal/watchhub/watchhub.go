@@ -226,9 +226,13 @@ type sub[T any] struct {
 	replay []*store.Event[T]
 
 	mu sync.Mutex
-	// pending is accepted events not yet taken for delivery. inflight is the
-	// batch run is currently sending. Their sum is how far the consumer is
-	// behind, and it is what capacity limits. The initial replay is neither.
+	// incoming is published events not yet admitted. pending is admitted
+	// events not yet taken for delivery. inflight is 1 while run is sending
+	// one live event. Capacity limits admitted events that have not yet been
+	// sent. The delivery goroutine admits and releases that count, so a
+	// consumer that has already received an event cannot be charged for it.
+	// The initial replay is neither incoming nor pending.
+	incoming   []*store.Event[T]
 	pending    []*store.Event[T]
 	inflight   int
 	overflowed bool
@@ -251,8 +255,9 @@ func (s *sub[T]) wants(et store.EventType) bool {
 	return ok
 }
 
-// enqueue appends ev to the pending queue, or trips the overflow flag. It is
-// called with the hub lock held and never blocks.
+// enqueue records ev for the delivery goroutine. It is called with the hub
+// lock held and never blocks. Overflow is decided by run, after it has
+// released the count for events already sent.
 func (s *sub[T]) enqueue(ev *store.Event[T]) {
 	if !s.wants(ev.EventType) {
 		return
@@ -262,23 +267,37 @@ func (s *sub[T]) enqueue(ev *store.Event[T]) {
 		s.mu.Unlock()
 		return
 	}
-	// inflight counts too. Otherwise a batch already taken for delivery stops
-	// counting, and a second full queue can build up behind it: the consumer
-	// falls behind by about twice the buffer before the watch ends.
-	if s.inflight+len(s.pending) >= s.capacity {
-		// The consumer has to re-list anyway, so holding the backlog buys
-		// nothing; drop it and let run deliver the terminal event.
-		s.overflowed = true
-		s.pending = nil
-	} else {
-		s.pending = append(s.pending, ev)
-	}
+	s.incoming = append(s.incoming, ev)
 	s.mu.Unlock()
 
 	select {
 	case s.notify <- struct{}{}:
 	default:
 	}
+}
+
+// admit moves incoming events into pending, or trips overflow when the
+// consumer is already at capacity. Only run calls it.
+func (s *sub[T]) admit() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.overflowed {
+		s.incoming = nil
+		return
+	}
+	for _, ev := range s.incoming {
+		// A failed watch still delivers events published before Fail.
+		if !s.failed && s.inflight+len(s.pending) >= s.capacity {
+			// Keep events already admitted: they were accepted. Drop the
+			// rest, including this one, and deliver the terminal event
+			// after the accepted backlog.
+			s.overflowed = true
+			s.incoming = nil
+			return
+		}
+		s.pending = append(s.pending, ev)
+	}
+	s.incoming = nil
 }
 
 // run owns s.ch for its entire lifetime and is the only goroutine that writes to
@@ -299,28 +318,39 @@ func (s *sub[T]) run(ctx context.Context) {
 		}
 	}
 
+	var sending *store.Event[T]
 	for {
+		s.admit()
+
 		s.mu.Lock()
-		batch := s.pending
-		s.pending = nil
-		s.inflight = len(batch)
+		if sending == nil && len(s.pending) > 0 {
+			sending = s.pending[0]
+			s.pending[0] = nil
+			s.pending = s.pending[1:]
+			s.inflight = 1
+		}
 		overflowed := s.overflowed
 		failed := s.failed
 		failErr := s.failErr
 		s.mu.Unlock()
 
-		for _, ev := range batch {
+		if sending != nil {
 			select {
-			case s.ch <- ev:
+			case s.ch <- sending:
+				sending = nil
 				s.mu.Lock()
-				s.inflight--
+				s.inflight = 0
 				s.mu.Unlock()
+			case <-s.notify:
+				// A publish arrived while this send was blocked. Admit it
+				// on the next iteration, then retry the same send.
 			case <-ctx.Done():
 				return
 			case <-s.stop:
 				s.reportClosed(ctx)
 				return
 			}
+			continue
 		}
 
 		if failed {

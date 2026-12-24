@@ -113,7 +113,7 @@ type Event[T any] struct {
 }
 ```
 
-`gomap` and `sqlite` deliver the writer's value, which aliases the caller's data when `T` contains a slice, map, or pointer. Don't mutate it. `postgres` delivers the value decoded from storage.
+The event is read-only. Subscribers of the same write share it, so changing `Name`, `EventType`, `Replay`, or `Object` is visible to the others. `gomap` and `sqlite` deliver the writer's value, which aliases the caller's data when `T` contains a slice, map, or pointer. Don't mutate it. `postgres` delivers the value decoded from storage.
 
 ### EventType
 
