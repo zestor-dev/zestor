@@ -15,6 +15,10 @@ import (
 const benchKindSize = 10_000
 
 func benchStore(b *testing.B) store.Store[Note] {
+	return benchStoreN(b, benchKindSize, 5)
+}
+
+func benchStoreN(b *testing.B, n, width int) store.Store[Note] {
 	b.Helper()
 	s, err := sqlite.New[Note](context.Background(), sqlite.Options{
 		DSN:         "file:" + filepath.Join(b.TempDir(), "bench.db"),
@@ -25,9 +29,9 @@ func benchStore(b *testing.B) store.Store[Note] {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { _ = s.Close() })
-	seed := make(map[string]Note, benchKindSize)
-	for i := range benchKindSize {
-		seed[fmt.Sprintf("k%05d", i)] = Note{Title: "s"}
+	seed := make(map[string]Note, n)
+	for i := range n {
+		seed[fmt.Sprintf("k%0*d", width, i)] = Note{Title: "s"}
 	}
 	if err := s.SetMany(context.Background(), "k", seed); err != nil {
 		b.Fatal(err)
@@ -123,6 +127,59 @@ func BenchmarkListPages10k(b *testing.B) {
 		}
 		if n != benchKindSize {
 			b.Fatalf("paged List len = %d, want %d", n, benchKindSize)
+		}
+	}
+}
+
+// BenchmarkListPage100At100k reads 100 entries from the middle of a 100,000-key
+// kind, the same page the gomap compare benchmark times.
+func BenchmarkListPage100At100k(b *testing.B) {
+	const n = 100_000
+	s := benchStoreN(b, n, 6)
+	p := s.(store.Pager[Note])
+	ctx := context.Background()
+	after := fmt.Sprintf("k%06d", n/2)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		got, err := p.ListPage(ctx, "k", &after, 100)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(got) != 100 {
+			b.Fatalf("ListPage len = %d, want 100", len(got))
+		}
+	}
+}
+
+// BenchmarkListPages100k reads a 100,000-key kind as pages of 500.
+func BenchmarkListPages100k(b *testing.B) {
+	const (
+		n    = 100_000
+		page = 500
+	)
+	s := benchStoreN(b, n, 6)
+	p := s.(store.Pager[Note])
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		var after *string
+		got := 0
+		for {
+			rows, err := p.ListPage(ctx, "k", after, page)
+			if err != nil {
+				b.Fatal(err)
+			}
+			got += len(rows)
+			if len(rows) < page {
+				break
+			}
+			last := rows[len(rows)-1].Key
+			after = &last
+		}
+		if got != n {
+			b.Fatalf("paged List len = %d, want %d", got, n)
 		}
 	}
 }
