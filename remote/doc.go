@@ -29,7 +29,8 @@
 //   - List filters run on the client, after the whole kind has been fetched.
 //     List, Keys, Values, and GetAll are each one call, so a bulk write stays
 //     atomic to that read. ListPage, KeysPage, and GetAllPage read one page,
-//     and a bulk write can land between pages.
+//     and a bulk write can land between pages. A positive page_size above
+//     DefaultMaxPageSize is rejected unless WithMaxPageSize changes the cap.
 //   - The store's own errors survive the network, so errors.Is works for
 //     ErrClosed, ErrKeyNotFound and the others. Any other error arrives as
 //     its message only, unless the same error is given to WithErrors on both

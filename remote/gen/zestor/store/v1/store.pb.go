@@ -353,7 +353,7 @@ type ListRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Kind  string                 `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
 	// page_size is the most entries to return. Zero returns the whole kind and
-	// ignores page_token.
+	// ignores page_token. A positive value above the handler maximum is rejected.
 	PageSize int32 `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
 	// page_token is empty to start at the first key, or the next_page_token of
 	// the previous page. It is opaque.
@@ -559,7 +559,7 @@ type KeysRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Kind  string                 `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
 	// page_size is the most keys to return. Zero returns every key and ignores
-	// page_token.
+	// page_token. A positive value above the handler maximum is rejected.
 	PageSize int32 `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
 	// page_token is empty to start at the first key, or the next_page_token of
 	// the previous page. It is opaque.
@@ -729,7 +729,8 @@ func (x *GetAllCursor) GetKey() string {
 type GetAllRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// page_size is the most entries to return, across kinds. Zero returns
-	// everything and ignores page_token.
+	// everything and ignores page_token. A positive value above the handler
+	// maximum is rejected.
 	PageSize int32 `protobuf:"varint,1,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
 	// page_token is unset to start at the beginning, or the next_page_token of
 	// the previous page.

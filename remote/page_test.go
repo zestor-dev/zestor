@@ -126,6 +126,19 @@ func checkPages(t *testing.T, p protocol, fallback bool) {
 	if connect.CodeOf(err) != connect.CodeInvalidArgument || neg != nil {
 		t.Errorf("negative page_size returned %v, %v", neg, err)
 	}
+	over, err := rpc.List(ctx, connect.NewRequest(&storev1.ListRequest{Kind: "k", PageSize: remote.DefaultMaxPageSize + 1}))
+	if connect.CodeOf(err) != connect.CodeInvalidArgument || over != nil {
+		t.Errorf("page_size above the default max returned %v, %v", over, err)
+	}
+	okPage, err := rpc.List(ctx, connect.NewRequest(&storev1.ListRequest{Kind: "k", PageSize: remote.DefaultMaxPageSize}))
+	if err != nil {
+		t.Errorf("page_size at the default max: %v", err)
+	} else if len(okPage.Msg.GetEntries()) != 4 {
+		t.Errorf("page_size at the default max returned %d entries, want 4", len(okPage.Msg.GetEntries()))
+	}
+	if _, _, err := c.ListPage(ctx, "k", "", remote.DefaultMaxPageSize+1); err == nil {
+		t.Error("ListPage above the default max succeeded")
+	}
 
 	got = nil
 	token = ""
@@ -170,6 +183,43 @@ func checkPages(t *testing.T, p protocol, fallback bool) {
 	cancel()
 	if _, _, err := c.ListPage(canceled, "k", "", 1); !errors.Is(err, context.Canceled) {
 		t.Errorf("ListPage on a canceled context returned %v, want Canceled", err)
+	}
+}
+
+func TestMaxPageSizeOption(t *testing.T) {
+	ctx := context.Background()
+	mem := gomap.NewMemStore[storetest.Value](store.StoreOptions[storetest.Value]{})
+	t.Cleanup(func() { _ = mem.Close() })
+	if _, err := mem.Set(ctx, "k", "a", storetest.Value{Name: "a"}); err != nil {
+		t.Fatal(err)
+	}
+
+	path, handler := remote.NewHandler(mem, &codec.JSON{}, remote.WithMaxPageSize(2))
+	mux := http.NewServeMux()
+	mux.Handle(path, handler)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	rpc := storev1connect.NewStoreServiceClient(srv.Client(), srv.URL)
+	if _, err := rpc.List(ctx, connect.NewRequest(&storev1.ListRequest{Kind: "k", PageSize: 2})); err != nil {
+		t.Fatalf("page_size at the configured max: %v", err)
+	}
+	over, err := rpc.List(ctx, connect.NewRequest(&storev1.ListRequest{Kind: "k", PageSize: 3}))
+	if connect.CodeOf(err) != connect.CodeInvalidArgument || over != nil {
+		t.Errorf("page_size above the configured max returned %v, %v", over, err)
+	}
+	if _, err := rpc.Keys(ctx, connect.NewRequest(&storev1.KeysRequest{Kind: "k", PageSize: 3})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("Keys page_size above the configured max: %v", err)
+	}
+	if _, err := rpc.GetAll(ctx, connect.NewRequest(&storev1.GetAllRequest{PageSize: 3})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("GetAll page_size above the configured max: %v", err)
+	}
+	unpaged, err := rpc.List(ctx, connect.NewRequest(&storev1.ListRequest{Kind: "k"}))
+	if err != nil {
+		t.Fatalf("unpaged List: %v", err)
+	}
+	if len(unpaged.Msg.GetEntries()) != 1 {
+		t.Fatalf("unpaged List len=%d, want 1", len(unpaged.Msg.GetEntries()))
 	}
 }
 

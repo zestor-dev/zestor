@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -19,6 +20,16 @@ import (
 // badPageSize rejects a negative page. Zero is the unpaged call.
 func badPageSize() error {
 	return connect.NewError(connect.CodeInvalidArgument, errors.New("page_size must be >= 0"))
+}
+
+func (h *server[T]) checkPageSize(n int32) error {
+	if n < 0 {
+		return badPageSize()
+	}
+	if n > 0 && int(n) > h.maxPageSize {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("page_size must be <= %d", h.maxPageSize))
+	}
+	return nil
 }
 
 // pageTokenPrefix keeps a continuation token distinct from "no token",

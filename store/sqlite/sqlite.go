@@ -825,6 +825,17 @@ func (s *sqLiteStore[T]) GetAll(ctx context.Context) (map[string]map[string]T, e
 
 var _ store.Pager[struct{}] = (*sqLiteStore[struct{}])(nil)
 
+// pageCap is how many entries a page reserves before reading. A caller may
+// ask for a huge limit on a small table; reserving that many slots used to
+// allocate hundreds of megabytes for a handful of rows.
+func pageCap(limit int) int {
+	const max = 1024
+	if limit < max {
+		return limit
+	}
+	return max
+}
+
 func (s *sqLiteStore[T]) ListPage(ctx context.Context, kind string, after *string, limit int) ([]store.KeyValue[T], error) {
 	if err := s.guardKind(ctx, kind); err != nil {
 		return nil, err
@@ -844,7 +855,7 @@ func (s *sqLiteStore[T]) ListPage(ctx context.Context, kind string, after *strin
 	}
 	defer rows.Close()
 
-	out := make([]store.KeyValue[T], 0, limit)
+	out := make([]store.KeyValue[T], 0, pageCap(limit))
 	for rows.Next() {
 		var k string
 		var blob []byte
@@ -879,7 +890,7 @@ func (s *sqLiteStore[T]) KeysPage(ctx context.Context, kind string, after *strin
 	}
 	defer rows.Close()
 
-	out := make([]string, 0, limit)
+	out := make([]string, 0, pageCap(limit))
 	for rows.Next() {
 		var k string
 		if err := rows.Scan(&k); err != nil {
@@ -909,7 +920,7 @@ func (s *sqLiteStore[T]) GetAllPage(ctx context.Context, after *store.PageCursor
 	}
 	defer rows.Close()
 
-	out := make([]store.KindValue[T], 0, limit)
+	out := make([]store.KindValue[T], 0, pageCap(limit))
 	for rows.Next() {
 		var kind, key string
 		var blob []byte

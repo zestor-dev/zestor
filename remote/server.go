@@ -22,13 +22,19 @@ import (
 // The handler does not close s.
 func NewHandler[T any](s store.Store[T], c codec.Codec, opts ...Option) (string, http.Handler) {
 	o := buildOptions(opts)
-	return storev1connect.NewStoreServiceHandler(&server[T]{store: s, codec: c, known: o.known}, o.handlerOpts...)
+	return storev1connect.NewStoreServiceHandler(&server[T]{
+		store:       s,
+		codec:       c,
+		known:       o.known,
+		maxPageSize: o.maxPageSize,
+	}, o.handlerOpts...)
 }
 
 type server[T any] struct {
-	store store.Store[T]
-	codec codec.Codec
-	known []error
+	store       store.Store[T]
+	codec       codec.Codec
+	known       []error
+	maxPageSize int
 }
 
 func (h *server[T]) fail(err error) error { return toConnectError(err, h.known) }
@@ -77,8 +83,8 @@ func (h *server[T]) Get(ctx context.Context, req *connect.Request[storev1.GetReq
 }
 
 func (h *server[T]) List(ctx context.Context, req *connect.Request[storev1.ListRequest]) (*connect.Response[storev1.ListResponse], error) {
-	if req.Msg.GetPageSize() < 0 {
-		return nil, badPageSize()
+	if err := h.checkPageSize(req.Msg.GetPageSize()); err != nil {
+		return nil, err
 	}
 	if req.Msg.GetPageSize() == 0 {
 		m, err := h.store.List(ctx, req.Msg.GetKind())
@@ -119,8 +125,8 @@ func (h *server[T]) Count(ctx context.Context, req *connect.Request[storev1.Coun
 }
 
 func (h *server[T]) Keys(ctx context.Context, req *connect.Request[storev1.KeysRequest]) (*connect.Response[storev1.KeysResponse], error) {
-	if req.Msg.GetPageSize() < 0 {
-		return nil, badPageSize()
+	if err := h.checkPageSize(req.Msg.GetPageSize()); err != nil {
+		return nil, err
 	}
 	if req.Msg.GetPageSize() == 0 {
 		keys, err := h.store.Keys(ctx, req.Msg.GetKind())
@@ -145,8 +151,8 @@ func (h *server[T]) Keys(ctx context.Context, req *connect.Request[storev1.KeysR
 }
 
 func (h *server[T]) GetAll(ctx context.Context, req *connect.Request[storev1.GetAllRequest]) (*connect.Response[storev1.GetAllResponse], error) {
-	if req.Msg.GetPageSize() < 0 {
-		return nil, badPageSize()
+	if err := h.checkPageSize(req.Msg.GetPageSize()); err != nil {
+		return nil, err
 	}
 	if req.Msg.GetPageSize() == 0 {
 		all, err := h.store.GetAll(ctx)
