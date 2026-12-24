@@ -760,6 +760,17 @@ SELECT kind, key, value FROM zestor_kv
  LIMIT $4`
 )
 
+// pageCap is how many entries a page reserves before reading. A caller may
+// ask for a huge limit on a small table; reserving that many slots used to
+// allocate hundreds of megabytes for a handful of rows.
+func pageCap(limit int) int {
+	const max = 1024
+	if limit < max {
+		return limit
+	}
+	return max
+}
+
 func (s *storePG[T]) ListPage(ctx context.Context, kind string, after *string, limit int) ([]store.KeyValue[T], error) {
 	ctx, cancel, err := s.guardKind(ctx, kind)
 	if err != nil {
@@ -781,7 +792,7 @@ func (s *storePG[T]) ListPage(ctx context.Context, kind string, after *string, l
 	}
 	defer rows.Close()
 
-	out := make([]store.KeyValue[T], 0, limit)
+	out := make([]store.KeyValue[T], 0, pageCap(limit))
 	for rows.Next() {
 		var k string
 		var b []byte
@@ -818,7 +829,7 @@ func (s *storePG[T]) KeysPage(ctx context.Context, kind string, after *string, l
 	}
 	defer rows.Close()
 
-	out := make([]string, 0, limit)
+	out := make([]string, 0, pageCap(limit))
 	for rows.Next() {
 		var k string
 		if err := rows.Scan(&k); err != nil {
@@ -850,7 +861,7 @@ func (s *storePG[T]) GetAllPage(ctx context.Context, after *store.PageCursor, li
 	}
 	defer rows.Close()
 
-	out := make([]store.KindValue[T], 0, limit)
+	out := make([]store.KindValue[T], 0, pageCap(limit))
 	for rows.Next() {
 		var kind, key string
 		var b []byte

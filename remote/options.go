@@ -10,19 +10,28 @@ import (
 // of them are ignored by the other.
 type Option func(*options)
 
+// DefaultMaxPageSize is the largest positive page_size a handler accepts
+// unless WithMaxPageSize raises or lowers it. Zero still means an unpaged
+// call. A larger page used to let one request reserve an unbounded result.
+const DefaultMaxPageSize = 10_000
+
 type options struct {
 	known       []error
 	httpClient  connect.HTTPClient
 	clientOpts  []connect.ClientOption
 	handlerOpts []connect.HandlerOption
+	maxPageSize int
 }
 
 func buildOptions(opts []Option) options {
-	o := options{httpClient: http.DefaultClient}
+	o := options{httpClient: http.DefaultClient, maxPageSize: DefaultMaxPageSize}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
 		}
+	}
+	if o.maxPageSize < 1 {
+		o.maxPageSize = DefaultMaxPageSize
 	}
 	return o
 }
@@ -62,4 +71,15 @@ func WithClientOptions(opts ...connect.ClientOption) Option {
 // example an interceptor that checks credentials.
 func WithHandlerOptions(opts ...connect.HandlerOption) Option {
 	return func(o *options) { o.handlerOpts = append(o.handlerOpts, opts...) }
+}
+
+// WithMaxPageSize sets the largest positive page_size the handler accepts.
+// Values below 1 leave DefaultMaxPageSize in place. page_size zero remains
+// the unpaged call and is not capped by this option.
+func WithMaxPageSize(n int) Option {
+	return func(o *options) {
+		if n > 0 {
+			o.maxPageSize = n
+		}
+	}
 }

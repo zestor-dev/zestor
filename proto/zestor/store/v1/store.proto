@@ -82,7 +82,7 @@ message GetResponse {
 message ListRequest {
   string kind = 1;
   // page_size is the most entries to return. Zero returns the whole kind and
-  // ignores page_token.
+  // ignores page_token. A positive value above the handler maximum is rejected.
   int32 page_size = 2;
   // page_token is empty to start at the first key, or the next_page_token of
   // the previous page. It is opaque.
@@ -107,7 +107,7 @@ message CountResponse {
 message KeysRequest {
   string kind = 1;
   // page_size is the most keys to return. Zero returns every key and ignores
-  // page_token.
+  // page_token. A positive value above the handler maximum is rejected.
   int32 page_size = 2;
   // page_token is empty to start at the first key, or the next_page_token of
   // the previous page. It is opaque.
@@ -129,7 +129,8 @@ message GetAllCursor {
 
 message GetAllRequest {
   // page_size is the most entries to return, across kinds. Zero returns
-  // everything and ignores page_token.
+  // everything and ignores page_token. A positive value above the handler
+  // maximum is rejected.
   int32 page_size = 1;
   // page_token is unset to start at the beginning, or the next_page_token of
   // the previous page.

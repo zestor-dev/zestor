@@ -109,6 +109,7 @@ protocol (binary and JSON) and over gRPC.
 | `WithHTTPClient(c)` | client | HTTP client; gRPC needs one that speaks HTTP/2 |
 | `WithClientOptions(opts...)` | client | Connect client options, e.g. `connect.WithGRPC()` or an interceptor that adds credentials |
 | `WithHandlerOptions(opts...)` | handler | Connect handler options, e.g. an interceptor that checks credentials |
+| `WithMaxPageSize(n)` | handler | Largest positive `page_size` accepted; default `DefaultMaxPageSize` |
 
 There is no built-in authentication. Use TLS, and an interceptor or HTTP
 middleware in front of the handler.
@@ -130,7 +131,7 @@ curl -H 'Content-Type: application/json' -d '{"kind":"users","key":"alice"}' $B/
 # {"found":true, "value":"eyJuYW1lIjoiQWxpY2UiLC..."}
 ```
 
-`page_size` reads one page. The token is opaque: pass `next_page_token` back as `page_token`. An empty token starts at the first key, and an empty `next_page_token` means this was the last page. `page_size` zero returns the whole kind in one response.
+`page_size` reads one page. The token is opaque: pass `next_page_token` back as `page_token`. An empty token starts at the first key, and an empty `next_page_token` means this was the last page. `page_size` zero returns the whole kind in one response. A positive `page_size` above the handler maximum is rejected; the default maximum is `remote.DefaultMaxPageSize` (10,000). Raise or lower it with `remote.WithMaxPageSize`.
 
 ```bash
 curl -H 'Content-Type: application/json' \
