@@ -50,8 +50,10 @@ CREATE INDEX IF NOT EXISTS idx_kv_kind ON zestor_kv(kind);
 	keysPageQuery      = `SELECT key FROM zestor_kv WHERE kind=? ORDER BY key COLLATE BINARY LIMIT ?;`
 	keysPageAfterQuery = `SELECT key FROM zestor_kv WHERE kind=? AND key COLLATE BINARY > ? ORDER BY key COLLATE BINARY LIMIT ?;`
 	allPageQuery       = `SELECT kind, key, value FROM zestor_kv ORDER BY kind COLLATE BINARY, key COLLATE BINARY LIMIT ?;`
-	allPageAfterQuery  = `SELECT kind, key, value FROM zestor_kv WHERE kind COLLATE BINARY > ? OR (kind COLLATE BINARY = ? AND key COLLATE BINARY > ?) ORDER BY kind COLLATE BINARY, key COLLATE BINARY LIMIT ?;`
-	setQuery           = `INSERT INTO zestor_kv(kind,key,value) VALUES(?,?,?) ON CONFLICT(kind,key) DO NOTHING;`
+	// Row comparison seeks the primary key. The OR form of the same predicate
+	// scans from the start of the remaining range on every page.
+	allPageAfterQuery = `SELECT kind, key, value FROM zestor_kv WHERE (kind, key) > (?, ?) ORDER BY kind COLLATE BINARY, key COLLATE BINARY LIMIT ?;`
+	setQuery          = `INSERT INTO zestor_kv(kind,key,value) VALUES(?,?,?) ON CONFLICT(kind,key) DO NOTHING;`
 
 	updateQuery = `
 UPDATE zestor_kv
@@ -912,7 +914,7 @@ func (s *sqLiteStore[T]) GetAllPage(ctx context.Context, after *store.PageCursor
 
 	q, args := allPageQuery, []any{limit}
 	if after != nil {
-		q, args = allPageAfterQuery, []any{after.Kind, after.Kind, after.Key, limit}
+		q, args = allPageAfterQuery, []any{after.Kind, after.Key, limit}
 	}
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {

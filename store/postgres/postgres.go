@@ -384,9 +384,10 @@ func (s *storePG[T]) guardKind(ctx context.Context, kind string) (context.Contex
 	return s.guard(ctx)
 }
 
-// schemaCurrentQuery is true when the tables, indexes, notify function, and
-// v2 trigger are present and the legacy trigger is gone. It reads catalogs
-// only, so it does not lock zestor_kv or zestor_outbox.
+// schemaCurrentQuery is true when the tables, indexes, notify function,
+// v2 trigger, and C collation on kind and key are present and the legacy
+// trigger is gone. It reads catalogs only, so it does not lock zestor_kv
+// or zestor_outbox.
 const schemaCurrentQuery = `
 SELECT
     to_regclass('zestor_kv') IS NOT NULL
@@ -416,6 +417,21 @@ SELECT
         WHERE NOT tgisinternal
           AND tgname = 'trg_zestor_outbox_notify'
           AND tgrelid = to_regclass('zestor_outbox')
+    )
+    AND (
+        SELECT count(*) FROM pg_catalog.pg_attribute a
+         WHERE a.attrelid = to_regclass('zestor_kv')
+           AND a.attname IN ('kind', 'key')
+           AND NOT a.attisdropped
+    ) = 2
+    AND NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_attribute a
+          JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation
+         WHERE a.attrelid = to_regclass('zestor_kv')
+           AND a.attname IN ('kind', 'key')
+           AND NOT a.attisdropped
+           AND c.collname <> 'C'
     )`
 
 type rowQueryer interface {
@@ -472,13 +488,32 @@ func (s *storePG[T]) ensureSchema(ctx context.Context) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS zestor_kv (
 		   ns_id      BIGINT  NOT NULL DEFAULT 0,
-		   kind       TEXT    NOT NULL,
-		   key        TEXT    NOT NULL,
+		   kind       TEXT    COLLATE "C" NOT NULL,
+		   key        TEXT    COLLATE "C" NOT NULL,
 		   value      BYTEA   NOT NULL,
 		   version    BIGINT  NOT NULL DEFAULT 1,
 		   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 		   PRIMARY KEY (ns_id, kind, key)
 		 );`,
+		// Existing tables keep the database collation, which cannot use the
+		// primary key for bytewise page scans. Rewriting the columns is a
+		// one-time migration; later opens see C and skip this path.
+		`DO $$
+		 BEGIN
+		   IF EXISTS (
+		     SELECT 1
+		       FROM pg_catalog.pg_attribute a
+		       JOIN pg_catalog.pg_collation c ON c.oid = a.attcollation
+		      WHERE a.attrelid = to_regclass('zestor_kv')
+		        AND a.attname IN ('kind', 'key')
+		        AND NOT a.attisdropped
+		        AND c.collname <> 'C'
+		   ) THEN
+		     ALTER TABLE zestor_kv
+		       ALTER COLUMN kind TYPE TEXT COLLATE "C",
+		       ALTER COLUMN key TYPE TEXT COLLATE "C";
+		   END IF;
+		 END $$;`,
 		`CREATE INDEX IF NOT EXISTS idx_kv_kind ON zestor_kv(ns_id, kind);`,
 
 		`CREATE TABLE IF NOT EXISTS zestor_outbox (
@@ -725,8 +760,9 @@ func (s *storePG[T]) GetAll(ctx context.Context) (map[string]map[string]T, error
 var _ store.Pager[struct{}] = (*storePG[struct{}])(nil)
 
 // Page queries compare and order bytewise, matching Go string order and the
-// fallback sort a remote handler uses for a store without Pager. "C" is a
-// built-in collation, so this does not depend on the database default.
+// fallback sort a remote handler uses for a store without Pager. kind and key
+// are COLLATE "C", so these predicates walk the primary key. "C" is a built-in
+// collation, so this does not depend on the database default.
 const (
 	listPageQuery = `
 SELECT key, value FROM zestor_kv
@@ -755,7 +791,7 @@ SELECT kind, key, value FROM zestor_kv
  LIMIT $2`
 	allPageAfterQuery = `
 SELECT kind, key, value FROM zestor_kv
- WHERE ns_id=$1 AND (kind COLLATE "C" > $2 OR (kind COLLATE "C" = $2 AND key COLLATE "C" > $3))
+ WHERE ns_id=$1 AND (kind COLLATE "C", key COLLATE "C") > ($2, $3)
  ORDER BY kind COLLATE "C", key COLLATE "C"
  LIMIT $4`
 )

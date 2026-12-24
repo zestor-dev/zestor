@@ -4,13 +4,70 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zestor-dev/zestor/codec"
+	"github.com/zestor-dev/zestor/store"
 )
+
+func TestGetAllPageSeeksPrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	st, err := New[string](ctx, Options{
+		DSN:   "file:" + filepath.Join(t.TempDir(), "zestor.db"),
+		Codec: &codec.JSON{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	s := st.(*sqLiteStore[string])
+
+	for _, kind := range []string{"a", "k", "z"} {
+		for i := 0; i < 200; i++ {
+			if _, err := s.Set(ctx, kind, fmt.Sprintf("k%03d", i), "v"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	rows, err := s.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+allPageAfterQuery, "k", "k100", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(detail)
+		plan.WriteByte('\n')
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	got := plan.String()
+	if !strings.Contains(got, "(kind,key)>(?,?)") {
+		t.Fatalf("GetAllPage did not seek the primary key:\n%s", got)
+	}
+	if strings.Contains(got, "SCAN ") {
+		t.Fatalf("GetAllPage scanned instead of seeking:\n%s", got)
+	}
+
+	page, err := s.GetAllPage(ctx, &store.PageCursor{Kind: "k", Key: "k100"}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != 2 || page[0].Kind != "k" || page[0].Key != "k101" {
+		t.Fatalf("GetAllPage = %+v", page)
+	}
+}
 
 func TestDumpUndecodableValue(t *testing.T) {
 	ctx := context.Background()
