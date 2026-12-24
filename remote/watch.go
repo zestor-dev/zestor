@@ -125,13 +125,14 @@ type watch[T any] struct {
 
 	mu sync.Mutex
 	// queue holds events received and not yet taken for delivery. sending is
-	// the event deliver is currently handing to the consumer. live counts
-	// admitted live events that have not yet been sent. deliver owns that
-	// count, so a consumer that has already received an event is not charged
-	// for it.
+	// the event deliver is currently handing to the consumer. live and replay
+	// count events that have not yet been sent, including sending. Those
+	// counts make overflow and replay checks O(1): scanning the queue on
+	// every delivery made a delayed snapshot cost grow with n².
 	queue   []queued[T]
 	sending *queued[T]
 	live    int
+	replay  int
 	// ended is set once no more events will be queued. end is the terminal
 	// event to deliver after the queue, or nil when the consumer cancelled.
 	ended bool
@@ -155,6 +156,11 @@ func (w *watch[T]) push(ev *store.Event[T]) bool {
 	if w.ended {
 		return false
 	}
+	if ev.Replay {
+		w.replay++
+	} else {
+		w.live++
+	}
 	w.queue = append(w.queue, queued[T]{ev: ev, live: !ev.Replay})
 	return true
 }
@@ -163,31 +169,13 @@ func (w *watch[T]) push(ev *store.Event[T]) bool {
 // Live events that arrive during replay stay queued behind it, and must not
 // overflow the watch until that snapshot has been delivered.
 func (w *watch[T]) replaying() bool {
-	if w.sending != nil && !w.sending.live {
-		return true
-	}
-	for _, q := range w.queue {
-		if !q.live {
-			return true
-		}
-	}
-	return false
+	return w.replay > 0
 }
 
 // admitOverflow ends the watch when live events not yet sent exceed capacity.
 // Only deliver calls it.
 func (w *watch[T]) admitOverflow() bool {
-	live := 0
-	if w.sending != nil && w.sending.live {
-		live++
-	}
-	for _, q := range w.queue {
-		if q.live {
-			live++
-		}
-	}
-	w.live = live
-	if live <= w.capacity {
+	if w.live <= w.capacity {
 		return false
 	}
 	// Keep the live events already accepted, up to capacity. Drop the rest
@@ -212,6 +200,10 @@ func (w *watch[T]) admitOverflow() bool {
 		w.queue[i] = queued[T]{}
 	}
 	w.queue = w.queue[:n]
+	w.live = kept
+	if w.sending != nil && w.sending.live {
+		w.live++
+	}
 	w.ended = true
 	w.end = w.errorEvent(store.ErrWatchOverflow)
 	// Do not cancel here. deliver still has to send the kept backlog and the
@@ -319,6 +311,11 @@ func (w *watch[T]) deliver() {
 			select {
 			case w.out <- sending.ev:
 				w.mu.Lock()
+				if w.sending.live {
+					w.live--
+				} else {
+					w.replay--
+				}
 				w.sending = nil
 				w.mu.Unlock()
 			case <-w.notify:
