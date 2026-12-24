@@ -33,6 +33,11 @@ const (
 	// single-bigint advisory lock, a different space from the two-key lock
 	// that serialises writes, so the two never block each other.
 	schemaLockID int64 = 0x7a65737400000002
+
+	// pageIndexLockID serialises CREATE INDEX CONCURRENTLY for idx_kv_page.
+	// It is a different bigint from schemaLockID so a schema migration and
+	// a concurrent index build do not wait on each other.
+	pageIndexLockID int64 = 0x7a65737400000003
 )
 
 // listenIdleTimeout is how long the listener waits for a notification before
@@ -163,6 +168,11 @@ func NewWithStoreOptions[T any](ctx context.Context, o Options, so store.StoreOp
 		listenReady:  make(chan struct{}),
 	}
 	if err := s.ensureSchema(ctx); err != nil {
+		listenCancel()
+		pool.Close()
+		return nil, err
+	}
+	if err := s.ensurePageIndex(ctx); err != nil {
 		listenCancel()
 		pool.Close()
 		return nil, err
@@ -727,25 +737,27 @@ var _ store.Pager[struct{}] = (*storePG[struct{}])(nil)
 // Page queries compare and order bytewise, matching Go string order and the
 // fallback sort a remote handler uses for a store without Pager. "C" is a
 // built-in collation, so this does not depend on the database default.
+// idx_kv_page is (ns_id, kind COLLATE "C", key COLLATE "C"), so these
+// predicates can seek that index. kind=$2 would not match the index collation.
 const (
 	listPageQuery = `
 SELECT key, value FROM zestor_kv
- WHERE ns_id=$1 AND kind=$2
+ WHERE ns_id=$1 AND kind COLLATE "C"=$2
  ORDER BY key COLLATE "C"
  LIMIT $3`
 	listPageAfterQuery = `
 SELECT key, value FROM zestor_kv
- WHERE ns_id=$1 AND kind=$2 AND key COLLATE "C" > $3
+ WHERE ns_id=$1 AND kind COLLATE "C"=$2 AND key COLLATE "C" > $3
  ORDER BY key COLLATE "C"
  LIMIT $4`
 	keysPageQuery = `
 SELECT key FROM zestor_kv
- WHERE ns_id=$1 AND kind=$2
+ WHERE ns_id=$1 AND kind COLLATE "C"=$2
  ORDER BY key COLLATE "C"
  LIMIT $3`
 	keysPageAfterQuery = `
 SELECT key FROM zestor_kv
- WHERE ns_id=$1 AND kind=$2 AND key COLLATE "C" > $3
+ WHERE ns_id=$1 AND kind COLLATE "C"=$2 AND key COLLATE "C" > $3
  ORDER BY key COLLATE "C"
  LIMIT $4`
 	allPageQuery = `
@@ -755,7 +767,7 @@ SELECT kind, key, value FROM zestor_kv
  LIMIT $2`
 	allPageAfterQuery = `
 SELECT kind, key, value FROM zestor_kv
- WHERE ns_id=$1 AND (kind COLLATE "C" > $2 OR (kind COLLATE "C" = $2 AND key COLLATE "C" > $3))
+ WHERE ns_id=$1 AND (kind COLLATE "C", key COLLATE "C") > ($2, $3)
  ORDER BY kind COLLATE "C", key COLLATE "C"
  LIMIT $4`
 )
@@ -1722,4 +1734,62 @@ func (s *storePG[T]) Dump(ctx context.Context, w io.Writer) error {
 		return err
 	}
 	return bw.Flush()
+}
+
+// ensurePageIndex builds idx_kv_page without blocking writers. CONCURRENTLY
+// cannot run in a transaction. ctx is the caller's: Options.Timeout does not
+// apply, because the build time follows the table size.
+func (s *storePG[T]) ensurePageIndex(ctx context.Context) error {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+
+	// valid is NULL when the index does not exist.
+	state := func() (valid *bool, err error) {
+		err = conn.QueryRow(ctx, `
+SELECT (SELECT indisvalid FROM pg_catalog.pg_index
+         WHERE indexrelid = to_regclass('idx_kv_page'))`).Scan(&valid)
+		return valid, err
+	}
+	for {
+		valid, err := state()
+		if err != nil || (valid != nil && *valid) {
+			return err
+		}
+		// Poll instead of blocking: a session waiting inside
+		// pg_advisory_lock holds a snapshot, and the concurrent build waits
+		// for old snapshots, so the two would deadlock.
+		var locked bool
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, pageIndexLockID).Scan(&locked); err != nil {
+			return err
+		}
+		if locked {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	defer func() {
+		_, _ = conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, pageIndexLockID)
+	}()
+
+	valid, err := state()
+	if err != nil || (valid != nil && *valid) {
+		return err
+	}
+	if valid != nil {
+		// An interrupted build leaves an invalid index behind.
+		if _, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS idx_kv_page`); err != nil {
+			return err
+		}
+	}
+	_, err = conn.Exec(ctx, `
+CREATE INDEX CONCURRENTLY idx_kv_page
+    ON zestor_kv (ns_id, kind COLLATE "C", key COLLATE "C")`)
+	return err
 }
