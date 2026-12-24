@@ -156,7 +156,6 @@ func (h *Hub[T]) Publish(kind string, evs ...*store.Event[T]) {
 		for _, ev := range evs {
 			s.enqueue(ev)
 		}
-		s.wake()
 	}
 }
 
@@ -230,11 +229,9 @@ type sub[T any] struct {
 	// incoming is published events not yet admitted. pending is admitted
 	// events not yet taken for delivery. inflight is 1 while run is sending
 	// one live event. Capacity limits admitted events that have not yet been
-	// sent. A burst larger than capacity is delivered if the consumer is
-	// reading; overflow means the consumer is not taking events. The
-	// delivery goroutine admits and releases that count, so a consumer that
-	// has already received an event cannot be charged for it. The initial
-	// replay is neither incoming nor pending.
+	// sent. The delivery goroutine admits and releases that count, so a
+	// consumer that has already received an event cannot be charged for it.
+	// The initial replay is neither incoming nor pending.
 	incoming   []*store.Event[T]
 	pending    []*store.Event[T]
 	inflight   int
@@ -272,19 +269,15 @@ func (s *sub[T]) enqueue(ev *store.Event[T]) {
 	}
 	s.incoming = append(s.incoming, ev)
 	s.mu.Unlock()
-}
 
-func (s *sub[T]) wake() {
 	select {
 	case s.notify <- struct{}{}:
 	default:
 	}
 }
 
-// admit moves incoming events into pending while the consumer has room.
-// A burst larger than capacity stays in incoming until delivery frees a
-// slot. Overflow is decided separately, and only when the consumer is not
-// taking events. Only run calls it.
+// admit moves incoming events into pending, or trips overflow when the
+// consumer is already at capacity. Only run calls it.
 func (s *sub[T]) admit() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -292,35 +285,19 @@ func (s *sub[T]) admit() {
 		s.incoming = nil
 		return
 	}
-	n := 0
-	for n < len(s.incoming) {
+	for _, ev := range s.incoming {
 		// A failed watch still delivers events published before Fail.
 		if !s.failed && s.inflight+len(s.pending) >= s.capacity {
-			break
+			// Keep events already admitted: they were accepted. Drop the
+			// rest, including this one, and deliver the terminal event
+			// after the accepted backlog.
+			s.overflowed = true
+			s.incoming = nil
+			return
 		}
-		s.pending = append(s.pending, s.incoming[n])
-		s.incoming[n] = nil
-		n++
+		s.pending = append(s.pending, ev)
 	}
-	s.incoming = s.incoming[n:]
-	if len(s.incoming) == 0 {
-		s.incoming = nil
-	}
-}
-
-// overflowIfBehind ends the watch when the consumer is not keeping up.
-// Events already admitted stay queued and are delivered before the terminal
-// error. Only run calls it.
-func (s *sub[T]) overflowIfBehind() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.overflowed || s.failed {
-		return
-	}
-	if len(s.incoming) > 0 && s.inflight+len(s.pending) >= s.capacity {
-		s.overflowed = true
-		s.incoming = nil
-	}
+	s.incoming = nil
 }
 
 // run owns s.ch for its entire lifetime and is the only goroutine that writes to
@@ -365,9 +342,8 @@ func (s *sub[T]) run(ctx context.Context) {
 				s.inflight = 0
 				s.mu.Unlock()
 			case <-s.notify:
-				// A later write arrived while this send was blocked. The
-				// consumer is not taking events, so a full buffer overflows.
-				s.overflowIfBehind()
+				// A publish arrived while this send was blocked. Admit it
+				// on the next iteration, then retry the same send.
 			case <-ctx.Done():
 				return
 			case <-s.stop:

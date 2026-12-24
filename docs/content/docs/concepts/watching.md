@@ -121,6 +121,8 @@ ch, _ := s.Watch(watchCtx, "users",
 
 Default is 128. `BufferSize` is how many live events may be accepted but not yet sent before the watch overflows and is terminated with `ErrWatchOverflow`. The initial replay does not count — see [No silent gaps](#no-silent-gaps).
 
+`SetMany` emits one live event per changed key. A call that changes more keys than `BufferSize` can overflow the watch, including a consumer that is reading, because the whole burst is accepted before delivery catches up. Raise `BufferSize` above the largest `SetMany`, or write in smaller batches.
+
 ### Combining Options
 
 Options can be combined:
@@ -237,6 +239,7 @@ it away could not learn that its view had become incomplete.
 To avoid overflowing in the first place:
 
 - raise `BufferSize` for bursty workloads
+- keep `SetMany` batches within `BufferSize`, or raise `BufferSize` to cover the largest batch
 - keep the handler fast, and offload heavy work to a worker pool
 
 ### Exactly-once close
@@ -249,7 +252,8 @@ watch overflows, or when the store is closed.
 If you `Set` a value equal to what is already stored (per the store's
 `CompareFn`, where supported), nothing is written and no event is emitted.
 `SetMany` skips unchanged keys the same way, so re-importing identical data is
-silent.
+silent. Each changed key is still one live event, and a batch larger than
+`BufferSize` can overflow watchers.
 
 ```go
 s.Set(ctx, "users", "alice", User{Name: "Alice"})  // create event

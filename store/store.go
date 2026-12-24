@@ -93,6 +93,11 @@ type Writer[T any] interface {
 	// re-import of unchanged data emits nothing.
 	//
 	// Events are emitted in key order, so the stream is deterministic.
+	// Each changed key is one live watch event. A call that changes more
+	// keys than a watcher's BufferSize can overflow that watch, including
+	// a consumer that is reading, because the burst is accepted before
+	// delivery catches up. Raise BufferSize above the largest SetMany, or
+	// write in smaller batches.
 	SetMany(ctx context.Context, kind string, values map[string]T) error
 	Delete(ctx context.Context, kind, key string) (existed bool, prev T, err error)
 }
@@ -241,7 +246,8 @@ type WatchOption[T any] func(*WatchCfg[T])
 
 // DefaultWatchBufferSize is how many live events a watcher may have accepted
 // but not yet sent before the watch overflows. The initial replay does not
-// count against it.
+// count against it. A single SetMany that changes more keys than this can
+// overflow a default watch.
 const DefaultWatchBufferSize = 128
 
 type WatchCfg[T any] struct {
@@ -251,6 +257,7 @@ type WatchCfg[T any] struct {
 	EventTypes map[EventType]struct{}
 	// how many live events may be outstanding before ErrWatchOverflow.
 	// 0 means DefaultWatchBufferSize. The initial replay does not count.
+	// A SetMany that changes more keys than this can overflow the watch.
 	BufferSize int
 }
 
