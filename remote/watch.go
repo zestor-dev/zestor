@@ -2,7 +2,6 @@ package remote
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 
@@ -262,18 +261,10 @@ func (w *watch[T]) deliver() {
 		if !w.ended {
 			w.admitOverflow()
 		}
-		if w.sending == nil && w.ended && w.end != nil && errors.Is(w.end.Err, store.ErrWatchOverflow) {
-			end := w.end
-			w.mu.Unlock()
-			select {
-			case w.out <- end:
-			case <-w.ctx.Done():
-			case <-w.stop:
-				w.reportClosed()
-			}
-			return
-		}
-		if w.sending == nil && len(w.queue) > 0 && !w.ended {
+		// Drain events already received even after the stream ends. finish
+		// keeps that queue for every terminal error, including overflow sent
+		// by the server. Client-side overflow clears the queue itself.
+		if w.sending == nil && len(w.queue) > 0 {
 			next := w.queue[0]
 			w.queue[0] = queued[T]{}
 			w.queue = w.queue[1:]
