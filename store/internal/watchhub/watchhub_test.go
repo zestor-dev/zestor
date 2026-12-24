@@ -143,6 +143,96 @@ func TestFailDeliversQueuedEventsThenCloses(t *testing.T) {
 	}
 }
 
+// A write that publishes more events than capacity must not overflow a
+// consumer that is reading. SetMany of more than DefaultWatchBufferSize
+// keys is the same burst.
+func TestBurstLargerThanBufferDoesNotOverflowReader(t *testing.T) {
+	h := New[int]()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer h.Close()
+
+	const capacity = 8
+	const n = capacity + 5
+	ch, err := h.Subscribe(ctx, "k", &store.WatchCfg[int]{BufferSize: capacity}, Hooks[int]{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := make(chan int, n)
+	go func() {
+		for ev := range ch {
+			if ev.Err != nil {
+				got <- -1
+				return
+			}
+			got <- ev.Object
+		}
+	}()
+	// Let the reader block on the channel before the burst arrives.
+	time.Sleep(20 * time.Millisecond)
+
+	evs := make([]*store.Event[int], n)
+	for i := range n {
+		evs[i] = ev(i)
+	}
+	h.Publish("k", evs...)
+
+	for i := range n {
+		select {
+		case obj := <-got:
+			if obj != i {
+				t.Fatalf("event %d: got %d", i, obj)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for burst event %d", i)
+		}
+	}
+}
+
+func TestBurstLargerThanBufferOverflowsUnreadWatch(t *testing.T) {
+	h := New[int]()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer h.Close()
+
+	ch, err := h.Subscribe(ctx, "k", &store.WatchCfg[int]{BufferSize: 4}, Hooks[int]{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := make([]*store.Event[int], 20)
+	for i := range evs {
+		evs[i] = ev(i)
+	}
+	h.Publish("k", evs...)
+	// A second write while the consumer is still unread makes the stall
+	// visible if the burst itself has not already overflowed.
+	h.Publish("k", ev(100))
+
+	var data int
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case got, ok := <-ch:
+			if !ok {
+				t.Fatal("channel closed without overflow")
+			}
+			if got.Err != nil {
+				if !errors.Is(got.Err, store.ErrWatchOverflow) {
+					t.Fatalf("terminal err=%v, want overflow", got.Err)
+				}
+				if data == 0 {
+					t.Fatal("overflow delivered no data events")
+				}
+				return
+			}
+			data++
+		case <-deadline:
+			t.Fatal("unread burst never overflowed")
+		}
+	}
+}
+
 func TestReplayDoesNotCountTowardCapacity(t *testing.T) {
 	h := New[int]()
 	ctx, cancel := context.WithCancel(context.Background())
