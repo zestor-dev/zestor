@@ -129,3 +129,70 @@ func TestWatchDeliversQueuedLiveEventsBeforeDisconnect(t *testing.T) {
 		}
 	}
 }
+
+func TestWatchReplayFinishesBeforeLiveOverflow(t *testing.T) {
+	ctx := context.Background()
+	s := gomap.NewMemStore[storetest.Value](store.StoreOptions[storetest.Value]{})
+	open := serve(t, s, protocols[0])
+	client := open()
+	t.Cleanup(func() { _ = client.Close() })
+
+	const n = 8
+	for i := range n {
+		key := fmt.Sprintf("k%d", i)
+		if _, err := s.Set(ctx, "k", key, storetest.Value{Name: key, N: i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wctx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	ch, err := client.Watch(wctx, "k", store.WithInitialReplay[storetest.Value](), store.WithBufferSize[storetest.Value](1))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Leave the snapshot unread, then write more live events than BufferSize.
+	// Replay must still arrive in full before overflow.
+	time.Sleep(300 * time.Millisecond)
+	for i := 1; i <= 3; i++ {
+		key := fmt.Sprintf("live%d", i)
+		if _, err := s.Set(ctx, "k", key, storetest.Value{Name: key, N: i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	var replay, live int
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatalf("channel closed after replay=%d live=%d, want overflow after the snapshot", replay, live)
+			}
+			if ev.Err != nil {
+				if !errors.Is(ev.Err, store.ErrWatchOverflow) {
+					t.Fatalf("terminal error = %v, want overflow", ev.Err)
+				}
+				if replay != n {
+					t.Fatalf("replay delivered %d events, want %d before overflow", replay, n)
+				}
+				if live != 1 {
+					t.Fatalf("live delivered %d events, want 1 before overflow", live)
+				}
+				return
+			}
+			if ev.Replay {
+				if live != 0 {
+					t.Fatal("replay event arrived after a live event")
+				}
+				replay++
+				continue
+			}
+			live++
+		case <-deadline:
+			t.Fatal("timed out waiting for replay and overflow")
+		}
+	}
+}

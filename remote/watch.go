@@ -159,6 +159,21 @@ func (w *watch[T]) push(ev *store.Event[T]) bool {
 	return true
 }
 
+// replaying reports whether a snapshot event is still waiting to be sent.
+// Live events that arrive during replay stay queued behind it, and must not
+// overflow the watch until that snapshot has been delivered.
+func (w *watch[T]) replaying() bool {
+	if w.sending != nil && !w.sending.live {
+		return true
+	}
+	for _, q := range w.queue {
+		if !q.live {
+			return true
+		}
+	}
+	return false
+}
+
 // admitOverflow ends the watch when live events not yet sent exceed capacity.
 // Only deliver calls it.
 func (w *watch[T]) admitOverflow() bool {
@@ -175,10 +190,32 @@ func (w *watch[T]) admitOverflow() bool {
 	if live <= w.capacity {
 		return false
 	}
-	w.queue = nil
+	// Keep the live events already accepted, up to capacity. Drop the rest
+	// and deliver overflow after that backlog, matching a local store.
+	keep := w.capacity
+	if w.sending != nil && w.sending.live {
+		keep--
+	}
+	kept := 0
+	n := 0
+	for _, q := range w.queue {
+		if q.live {
+			if kept >= keep {
+				continue
+			}
+			kept++
+		}
+		w.queue[n] = q
+		n++
+	}
+	for i := n; i < len(w.queue); i++ {
+		w.queue[i] = queued[T]{}
+	}
+	w.queue = w.queue[:n]
 	w.ended = true
 	w.end = w.errorEvent(store.ErrWatchOverflow)
-	w.cancel()
+	// Do not cancel here. deliver still has to send the kept backlog and the
+	// overflow event; cancelling now can close the watch before those go out.
 	return true
 }
 
@@ -258,7 +295,10 @@ func (w *watch[T]) deliver() {
 	defer w.cancel()
 	for {
 		w.mu.Lock()
-		if !w.ended {
+		// Replay does not count against BufferSize. Checking overflow while
+		// snapshot events are still queued would drop the rest of the replay
+		// if live writes arrived before the consumer started reading.
+		if !w.ended && !w.replaying() {
 			w.admitOverflow()
 		}
 		// Drain events already received even after the stream ends. finish
