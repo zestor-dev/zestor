@@ -19,11 +19,15 @@ type memStore[T any] struct {
 	mu sync.RWMutex
 	// kind -> (key -> obj)
 	kinds map[string]map[string]T
+	// order is the sorted key index used by the page methods. It is nil
+	// unless the store was created with NewIndexedMemStore.
+	order map[string]*kindIndex
 	// kind -> validation function
 	validationFns map[string]store.ValidateFunc[T]
 	// compare func
 	compareFn store.CompareFunc[T]
 	closed    bool
+	indexed   bool
 
 	// hub is published to while mu is held, so queue order matches write order.
 	hub *watchhub.Hub[T]
@@ -45,6 +49,15 @@ func NewMemStore[T any](opt store.StoreOptions[T]) store.Store[T] {
 	return ms
 }
 
+// NewIndexedMemStore is NewMemStore with a sorted key index. Page walks no
+// longer rescan the kind, and each create or delete updates the index.
+func NewIndexedMemStore[T any](opt store.StoreOptions[T]) store.Store[T] {
+	s := NewMemStore(opt).(*memStore[T])
+	s.indexed = true
+	s.order = make(map[string]*kindIndex)
+	return s
+}
+
 func requireKind(kind string) error {
 	if kind == "" {
 		return store.ErrKindRequired
@@ -55,13 +68,41 @@ func requireKind(kind string) error {
 func (s *memStore[T]) ensureKind(kind string) {
 	if _, ok := s.kinds[kind]; !ok {
 		s.kinds[kind] = make(map[string]T)
+		if s.indexed {
+			s.order[kind] = &kindIndex{}
+		}
 	}
 }
 
 func (s *memStore[T]) dropEmptyKind(kind string) {
 	if len(s.kinds[kind]) == 0 {
 		delete(s.kinds, kind)
+		if s.indexed {
+			delete(s.order, kind)
+		}
 	}
+}
+
+func (s *memStore[T]) indexInsert(kind, key string) {
+	if s.indexed {
+		s.order[kind].insert(key)
+	}
+}
+
+func (s *memStore[T]) indexDelete(kind, key string) {
+	if s.indexed {
+		s.order[kind].delete(key)
+	}
+}
+
+func (s *memStore[T]) pageKeys(kind string, after *string, limit int) []string {
+	if s.indexed {
+		if s.order[kind] == nil {
+			return nil
+		}
+		return s.order[kind].page(after, limit)
+	}
+	return smallestKeys(s.kinds[kind], after, limit)
 }
 
 func cloneMap[T any](in map[string]T) map[string]T {
@@ -196,6 +237,9 @@ func (s *memStore[T]) Set(ctx context.Context, kind, key string, value T) (store
 		return store.SetUnchanged, nil
 	}
 	s.kinds[kind][key] = value
+	if !existed {
+		s.indexInsert(kind, key)
+	}
 
 	result, evType := store.SetCreated, store.EventTypeCreate
 	if existed {
@@ -247,6 +291,9 @@ func (s *memStore[T]) SetMany(ctx context.Context, kind string, values map[strin
 			evType = store.EventTypeCreate
 		}
 		s.kinds[kind][k] = v
+		if !existed {
+			s.indexInsert(kind, k)
+		}
 		evs = append(evs, &store.Event[T]{Kind: kind, Name: k, EventType: evType, Object: v})
 	}
 
@@ -273,6 +320,7 @@ func (s *memStore[T]) Delete(ctx context.Context, kind, key string) (bool, T, er
 		return false, zero, nil
 	}
 	delete(s.kinds[kind], key)
+	s.indexDelete(kind, key)
 	s.dropEmptyKind(kind)
 
 	s.hub.Publish(kind, &store.Event[T]{Kind: kind, Name: key, EventType: store.EventTypeDelete, Object: prev})
@@ -435,7 +483,7 @@ func (s *memStore[T]) ListPage(ctx context.Context, kind string, after *string, 
 	if s.closed {
 		return nil, store.ErrClosed
 	}
-	keys := smallestKeys(s.kinds[kind], after, limit)
+	keys := s.pageKeys(kind, after, limit)
 	out := make([]store.KeyValue[T], len(keys))
 	m := s.kinds[kind]
 	for i, k := range keys {
@@ -459,7 +507,7 @@ func (s *memStore[T]) KeysPage(ctx context.Context, kind string, after *string, 
 	if s.closed {
 		return nil, store.ErrClosed
 	}
-	return smallestKeys(s.kinds[kind], after, limit), nil
+	return s.pageKeys(kind, after, limit), nil
 }
 
 func (s *memStore[T]) GetAllPage(ctx context.Context, after *store.PageCursor, limit int) ([]store.KindValue[T], error) {
@@ -473,6 +521,9 @@ func (s *memStore[T]) GetAllPage(ctx context.Context, after *store.PageCursor, l
 	defer s.mu.RUnlock()
 	if s.closed {
 		return nil, store.ErrClosed
+	}
+	if s.indexed {
+		return s.getAllPageIndexed(after, limit), nil
 	}
 	h := &kindHeap[T]{rows: make([]store.KindValue[T], 0, min(limit, countEntries(s.kinds)))}
 	for kind, m := range s.kinds {
@@ -496,6 +547,27 @@ func (s *memStore[T]) GetAllPage(ctx context.Context, after *store.PageCursor, l
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Key, b.Key))
 	})
 	return out, nil
+}
+
+func (s *memStore[T]) getAllPageIndexed(after *store.PageCursor, limit int) []store.KindValue[T] {
+	out := make([]store.KindValue[T], 0, min(limit, countEntries(s.kinds)))
+	for _, kind := range slices.Sorted(maps.Keys(s.kinds)) {
+		if after != nil && kind < after.Kind {
+			continue
+		}
+		var afterKey *string
+		if after != nil && kind == after.Kind {
+			afterKey = &after.Key
+		}
+		remain := limit - len(out)
+		for _, key := range s.order[kind].page(afterKey, remain) {
+			out = append(out, store.KindValue[T]{Kind: kind, Key: key, Value: s.kinds[kind][key]})
+		}
+		if len(out) == limit {
+			break
+		}
+	}
+	return out
 }
 
 func countEntries[T any](kinds map[string]map[string]T) int {

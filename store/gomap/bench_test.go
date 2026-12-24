@@ -19,8 +19,16 @@ type benchVal struct {
 }
 
 func benchStore(b *testing.B) store.Store[benchVal] {
+	return benchStoreFrom(b, gomap.NewMemStore[benchVal])
+}
+
+func benchIndexedStore(b *testing.B) store.Store[benchVal] {
+	return benchStoreFrom(b, gomap.NewIndexedMemStore[benchVal])
+}
+
+func benchStoreFrom(b *testing.B, open func(store.StoreOptions[benchVal]) store.Store[benchVal]) store.Store[benchVal] {
 	b.Helper()
-	s := gomap.NewMemStore[benchVal](store.StoreOptions[benchVal]{})
+	s := open(store.StoreOptions[benchVal]{})
 	b.Cleanup(func() { _ = s.Close() })
 	seed := make(map[string]benchVal, benchKindSize)
 	for i := range benchKindSize {
@@ -120,6 +128,75 @@ func BenchmarkListPages10k(b *testing.B) {
 		}
 		if n != benchKindSize {
 			b.Fatalf("paged List len = %d, want %d", n, benchKindSize)
+		}
+	}
+}
+
+func BenchmarkIndexedListPage100(b *testing.B) {
+	s := benchIndexedStore(b)
+	p := s.(store.Pager[benchVal])
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		got, err := p.ListPage(ctx, "k", nil, 100)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(got) != 100 {
+			b.Fatalf("ListPage len = %d, want 100", len(got))
+		}
+	}
+}
+
+func BenchmarkIndexedListPages10k(b *testing.B) {
+	const page = 500
+	s := benchIndexedStore(b)
+	p := s.(store.Pager[benchVal])
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		var after *string
+		n := 0
+		for {
+			got, err := p.ListPage(ctx, "k", after, page)
+			if err != nil {
+				b.Fatal(err)
+			}
+			n += len(got)
+			if len(got) < page {
+				break
+			}
+			last := got[len(got)-1].Key
+			after = &last
+		}
+		if n != benchKindSize {
+			b.Fatalf("paged List len = %d, want %d", n, benchKindSize)
+		}
+	}
+}
+
+func BenchmarkIndexedSetNewKey(b *testing.B) {
+	s := gomap.NewIndexedMemStore[benchVal](store.StoreOptions[benchVal]{})
+	b.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		if _, err := s.Set(ctx, "k", fmt.Sprintf("n%08d", i), benchVal{Name: "s"}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkSetNewKey(b *testing.B) {
+	s := gomap.NewMemStore[benchVal](store.StoreOptions[benchVal]{})
+	b.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		if _, err := s.Set(ctx, "k", fmt.Sprintf("n%08d", i), benchVal{Name: "s"}); err != nil {
+			b.Fatal(err)
 		}
 	}
 }
