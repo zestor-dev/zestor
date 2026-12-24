@@ -273,7 +273,11 @@ func (w *watch[T]) deliver() {
 			}
 			return
 		}
-		if w.sending == nil && len(w.queue) > 0 && !w.ended {
+		// Drain events already received even after the stream ends. finish
+		// keeps that queue so a disconnect or decode error does not drop
+		// writes the consumer has not seen yet. Overflow clears the queue
+		// itself, so this is a no-op on that path.
+		if w.sending == nil && len(w.queue) > 0 {
 			next := w.queue[0]
 			w.queue[0] = queued[T]{}
 			w.queue = w.queue[1:]
