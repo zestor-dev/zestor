@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -459,5 +460,48 @@ func TestIndexedHugeLimitReturnsAllKeys(t *testing.T) {
 	}
 	if !slices.Equal(got, []string{"a", "b"}) {
 		t.Fatalf("KeysPage = %v, want [a b]", got)
+	}
+}
+
+func TestIndexedMaxIntLimitAfterCursor(t *testing.T) {
+	ctx := context.Background()
+	s := indexedStore(t)
+	p := s.(store.Pager[storetest.Value])
+	for _, key := range []string{"a", "b", "c"} {
+		if _, err := s.Set(ctx, "k", key, storetest.Value{Name: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Set(ctx, "z", "a", storetest.Value{Name: "z"}); err != nil {
+		t.Fatal(err)
+	}
+
+	after := "a"
+	keys, err := p.KeysPage(ctx, "k", &after, math.MaxInt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(keys, []string{"b", "c"}) {
+		t.Fatalf("KeysPage MaxInt after cursor = %v, want [b c]", keys)
+	}
+
+	page, err := p.ListPage(ctx, "k", &after, math.MaxInt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != 2 || page[0].Key != "b" || page[1].Key != "c" {
+		t.Fatalf("ListPage MaxInt after cursor = %+v", page)
+	}
+
+	rows, err := p.GetAllPage(ctx, &store.PageCursor{Kind: "k", Key: "a"}, math.MaxInt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, len(rows))
+	for i, row := range rows {
+		got[i] = row.Kind + "/" + row.Key
+	}
+	if !slices.Equal(got, []string{"k/b", "k/c", "z/a"}) {
+		t.Fatalf("GetAllPage MaxInt after cursor = %v", got)
 	}
 }

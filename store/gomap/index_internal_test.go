@@ -1,6 +1,7 @@
 package gomap
 
 import (
+	"math"
 	"slices"
 	"testing"
 )
@@ -84,6 +85,11 @@ func TestKindIndexPage(t *testing.T) {
 
 	if got := idx.page(nil, 100); !slices.Equal(got, []string{"", "a", "b", "c"}) {
 		t.Fatalf("limit past end = %#v", got)
+	}
+
+	after := "a"
+	if got := idx.page(&after, math.MaxInt); !slices.Equal(got, []string{"b", "c"}) {
+		t.Fatalf("MaxInt after cursor = %#v, want [b c]", got)
 	}
 }
 

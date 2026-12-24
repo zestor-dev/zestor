@@ -86,6 +86,10 @@ func (x *kindIndex) page(after *string, limit int) []string {
 	if start >= len(x.keys) {
 		return nil
 	}
-	end := min(start+limit, len(x.keys))
-	return slices.Clone(x.keys[start:end])
+	// start+limit overflows when start > 0 and limit is near MaxInt.
+	n := len(x.keys) - start
+	if limit < n {
+		n = limit
+	}
+	return slices.Clone(x.keys[start : start+n])
 }
