@@ -2,6 +2,7 @@ package remote
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -124,11 +125,14 @@ type watch[T any] struct {
 	wg       sync.WaitGroup
 
 	mu sync.Mutex
-	// queue holds events received and not yet taken for delivery. live counts
-	// the live ones among them, plus the one deliver is sending, if live. That
-	// sum is how far the consumer is behind, and it is what capacity limits.
-	queue []queued[T]
-	live  int
+	// queue holds events received and not yet taken for delivery. sending is
+	// the event deliver is currently handing to the consumer. live counts
+	// admitted live events that have not yet been sent. deliver owns that
+	// count, so a consumer that has already received an event is not charged
+	// for it.
+	queue   []queued[T]
+	sending *queued[T]
+	live    int
 	// ended is set once no more events will be queued. end is the terminal
 	// event to deliver after the queue, or nil when the consumer cancelled.
 	ended bool
@@ -142,8 +146,9 @@ func (w *watch[T]) wake() {
 	}
 }
 
-// push queues ev, or ends the watch if a live event finds the consumer a full
-// buffer behind. It reports whether receiving should continue.
+// push queues ev for delivery. Overflow is decided by deliver, after it has
+// released the count for events already sent. It reports whether receiving
+// should continue.
 func (w *watch[T]) push(ev *store.Event[T]) bool {
 	w.mu.Lock()
 	defer w.wake()
@@ -151,19 +156,30 @@ func (w *watch[T]) push(ev *store.Event[T]) bool {
 	if w.ended {
 		return false
 	}
-	live := !ev.Replay
-	if live && w.live >= w.capacity {
-		// The consumer has to re-list anyway, so the backlog is dropped.
-		w.queue = nil
-		w.ended = true
-		w.end = w.errorEvent(store.ErrWatchOverflow)
-		w.cancel()
+	w.queue = append(w.queue, queued[T]{ev: ev, live: !ev.Replay})
+	return true
+}
+
+// admitOverflow ends the watch when live events not yet sent exceed capacity.
+// Only deliver calls it.
+func (w *watch[T]) admitOverflow() bool {
+	live := 0
+	if w.sending != nil && w.sending.live {
+		live++
+	}
+	for _, q := range w.queue {
+		if q.live {
+			live++
+		}
+	}
+	w.live = live
+	if live <= w.capacity {
 		return false
 	}
-	w.queue = append(w.queue, queued[T]{ev: ev, live: live})
-	if live {
-		w.live++
-	}
+	w.queue = nil
+	w.ended = true
+	w.end = w.errorEvent(store.ErrWatchOverflow)
+	w.cancel()
 	return true
 }
 
@@ -243,30 +259,47 @@ func (w *watch[T]) deliver() {
 	defer w.cancel()
 	for {
 		w.mu.Lock()
-		if len(w.queue) > 0 {
+		if !w.ended {
+			w.admitOverflow()
+		}
+		if w.sending == nil && w.ended && w.end != nil && errors.Is(w.end.Err, store.ErrWatchOverflow) {
+			end := w.end
+			w.mu.Unlock()
+			select {
+			case w.out <- end:
+			case <-w.ctx.Done():
+			case <-w.stop:
+				w.reportClosed()
+			}
+			return
+		}
+		if w.sending == nil && len(w.queue) > 0 && !w.ended {
 			next := w.queue[0]
 			w.queue[0] = queued[T]{}
 			w.queue = w.queue[1:]
-			w.mu.Unlock()
+			w.sending = &next
+		}
+		sending := w.sending
+		ended := w.ended
+		end := w.end
+		w.mu.Unlock()
 
+		if sending != nil {
 			select {
-			case w.out <- next.ev:
+			case w.out <- sending.ev:
+				w.mu.Lock()
+				w.sending = nil
+				w.mu.Unlock()
+			case <-w.notify:
 			case <-w.ctx.Done():
 				return
 			case <-w.stop:
 				w.reportClosed()
 				return
 			}
-			if next.live {
-				w.mu.Lock()
-				w.live--
-				w.mu.Unlock()
-			}
 			continue
 		}
-		if w.ended {
-			end := w.end
-			w.mu.Unlock()
+		if ended {
 			if end != nil {
 				select {
 				case w.out <- end:
@@ -277,7 +310,6 @@ func (w *watch[T]) deliver() {
 			}
 			return
 		}
-		w.mu.Unlock()
 
 		select {
 		case <-w.notify:

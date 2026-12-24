@@ -15,8 +15,8 @@ var (
 	// ErrWatchOverflow terminates a watch whose consumer fell too far behind.
 	// It is delivered as the Err field of a final EventTypeError event, after
 	// which the channel is closed. The consumer's view of the store is
-	// incomplete at that point and must be rebuilt by re-listing and
-	// re-watching. See the Watcher contract below.
+	// incomplete at that point and must be rebuilt with a fresh watch that
+	// uses WithInitialReplay into an empty map. See the Watcher contract below.
 	ErrWatchOverflow = errors.New("watch overflow: consumer fell behind, re-list required")
 
 	// ErrDecode terminates a watch when a stored value cannot be decoded. The
@@ -204,6 +204,8 @@ type KeyValue[T any] struct {
 
 type FilterFunc[T any] func(key string, val T) bool
 
+// Event is read-only. Subscribers of the same write share one event, so
+// changing Name, EventType, Replay, or Object is visible to the others.
 type Event[T any] struct {
 	Kind      string
 	Name      string

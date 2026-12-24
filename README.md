@@ -99,7 +99,7 @@ go func() {
         // A watcher that falls behind is told so rather than silently losing
         // events: this is the last event, and the channel closes next.
         if event.Err != nil {
-            log.Printf("watch ended: %v — re-list and re-watch to resync", event.Err)
+            log.Printf("watch ended: %v — rebuild with a fresh replay watch", event.Err)
             return
         }
         fmt.Printf("Event: %s %s/%s\n", event.EventType, event.Kind, event.Name)
