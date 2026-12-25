@@ -110,6 +110,7 @@ type storePG[T any] struct {
 	// watchers.
 	startID int64
 
+	listenCtx    context.Context
 	listenCancel context.CancelFunc
 	listenWG     sync.WaitGroup
 
@@ -164,6 +165,7 @@ func NewWithStoreOptions[T any](ctx context.Context, o Options, so store.StoreOp
 		hub:          watchhub.New[T](),
 		cursors:      make(map[string]*kindCursor),
 		draining:     make(map[string]*drainState),
+		listenCtx:    listenCtx,
 		listenCancel: listenCancel,
 		listenReady:  make(chan struct{}),
 	}
@@ -228,6 +230,11 @@ func (s *storePG[T]) pruneLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// Unwatched notifications no longer move the cursor, so a kind
+			// nobody is watching would otherwise keep its outbox rows until
+			// the next Watch. Jump those cursors here, then delete what the
+			// retention age allows.
+			_ = s.advanceUnwatchedCursors(ctx)
 			_ = s.pruneOutbox(ctx)
 		}
 	}
@@ -1314,15 +1321,35 @@ func (s *storePG[T]) Watch(ctx context.Context, kind string, opts ...store.Watch
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := s.catchUpLocked(opCtx, c, kind); err != nil {
+	// A kind that already has a watcher still has to drain: those subscribers
+	// are owed every committed row, and the new watcher must not see writes
+	// that finished before it subscribed. A kind nobody is watching can skip
+	// the decode and jump the cursor to the newest committed id instead.
+	// Unwatched notifications leave that cursor behind on purpose.
+	watching := s.hub.Watching(kind)
+	if watching {
+		if err := s.catchUpLocked(opCtx, c, kind); err != nil {
+			return nil, err
+		}
+	} else if err := s.advanceCursorLocked(opCtx, c, kind); err != nil {
 		return nil, err
 	}
 
-	return s.hub.Subscribe(ctx, kind, cfg, watchhub.Hooks[T]{
+	ch, err := s.hub.Subscribe(ctx, kind, cfg, watchhub.Hooks[T]{
 		Snapshot: func() ([]*store.Event[T], error) {
 			return s.snapshot(opCtx, kind)
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	if !watching {
+		// A write can commit after the cursor jump and notify while this kind
+		// still has no subscriber. That notification is ignored, so the new
+		// watcher drains once itself.
+		s.launchDrain(s.listenCtx, kind)
+	}
+	return ch, nil
 }
 
 func (s *storePG[T]) snapshot(ctx context.Context, kind string) ([]*store.Event[T], error) {
@@ -1469,23 +1496,10 @@ func (s *storePG[T]) catchUpLocked(ctx context.Context, c *kindCursor, kind stri
 }
 
 func (s *storePG[T]) triggerDrain(ctx context.Context, kind string) {
+	// Nobody watching: leave the cursor where it is. The next Watch of this
+	// kind jumps it forward in one query, and a write that lands in that
+	// window is picked up by the drain Watch starts after it subscribes.
 	if s.hub.Watching(kind) {
-		s.launchDrain(ctx, kind)
-		return
-	}
-	// Nobody is watching, so decoding the rows would be wasted. Remember how
-	// far the outbox got instead. A later Watch catches up from this cursor
-	// and does not receive the writes that predate it. Recheck under the
-	// kind's lock: a watcher can arrive while this waits, and that watcher
-	// needs a real drain.
-	c := s.cursor(kind)
-	c.mu.Lock()
-	watching := s.hub.Watching(kind)
-	if !watching {
-		s.advanceCursorLocked(ctx, c, kind)
-	}
-	c.mu.Unlock()
-	if watching {
 		s.launchDrain(ctx, kind)
 	}
 }
@@ -1493,21 +1507,75 @@ func (s *storePG[T]) triggerDrain(ctx context.Context, kind string) {
 // advanceCursorLocked moves kind's cursor to the newest committed outbox row.
 // The caller holds c.mu. Writers in a namespace commit in id order, so a
 // committed max cannot leave an older row still in flight.
-func (s *storePG[T]) advanceCursorLocked(ctx context.Context, c *kindCursor, kind string) {
+func (s *storePG[T]) advanceCursorLocked(ctx context.Context, c *kindCursor, kind string) error {
 	cursor := s.startID
 	if c.seen {
 		cursor = c.lastID
 	}
+	qctx, cancel := s.bound(ctx)
+	defer cancel()
 	var maxID int64
-	err := s.pool.QueryRow(ctx, `
+	err := s.pool.QueryRow(qctx, `
 SELECT COALESCE(MAX(id), $3)
   FROM zestor_outbox
  WHERE ns_id = $1 AND kind = $2 AND id > $3`, s.ns, kind, cursor).Scan(&maxID)
-	if err != nil || maxID <= cursor {
-		return
+	if err != nil {
+		return err
+	}
+	if maxID <= cursor {
+		return nil
 	}
 	c.lastID = maxID
 	c.seen = true
+	return nil
+}
+
+// advanceUnwatchedCursors jumps the cursor of every kind that has outbox rows
+// and no subscriber. Retention uses this so unwatched writes can still be
+// deleted after OutboxRetention. Watch jumps the same cursor itself so a new
+// subscriber does not replay those writes.
+func (s *storePG[T]) advanceUnwatchedCursors(ctx context.Context) error {
+	qctx, cancel := s.bound(ctx)
+	rows, err := s.pool.Query(qctx, `
+SELECT DISTINCT kind FROM zestor_outbox
+ WHERE ns_id = $1 AND id > $2`, s.ns, s.startID)
+	if err != nil {
+		cancel()
+		return err
+	}
+	var kinds []string
+	for rows.Next() {
+		var kind string
+		if err := rows.Scan(&kind); err != nil {
+			rows.Close()
+			cancel()
+			return err
+		}
+		kinds = append(kinds, kind)
+	}
+	err = rows.Err()
+	rows.Close()
+	cancel()
+	if err != nil {
+		return err
+	}
+
+	for _, kind := range kinds {
+		if s.hub.Watching(kind) {
+			continue
+		}
+		c := s.cursor(kind)
+		c.mu.Lock()
+		var advErr error
+		if !s.hub.Watching(kind) {
+			advErr = s.advanceCursorLocked(ctx, c, kind)
+		}
+		c.mu.Unlock()
+		if advErr != nil {
+			return advErr
+		}
+	}
+	return nil
 }
 
 func (s *storePG[T]) launchDrain(ctx context.Context, kind string) {

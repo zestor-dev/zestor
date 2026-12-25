@@ -780,7 +780,8 @@ func TestUnwatchedWritesAreNotReplayed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Let the notifications move the cursor before the watcher exists.
+	// Let the unwatched notifications arrive before the watcher exists.
+	// Watch itself jumps the cursor past those writes.
 	time.Sleep(300 * time.Millisecond)
 
 	watchCtx, cancel := context.WithCancel(ctx)
@@ -811,6 +812,145 @@ func TestUnwatchedWritesAreNotReplayed(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a write made after subscribing never arrived")
+	}
+}
+
+// The last watcher leaving puts the kind back in the unwatched path. Writes
+// after that must not be replayed to the next watcher, and a write after the
+// new subscription still has to arrive.
+func TestRewatchAfterUnwatchedWrites(t *testing.T) {
+	ctx := context.Background()
+	s := newStore[TestData](t, nextNamespace())
+	defer s.Close()
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	ch, err := s.Watch(watchCtx, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Set(ctx, "k", "seen", TestData{Name: "seen"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev, ok := <-ch:
+		if !ok || ev.Err != nil || ev.Name != "seen" {
+			t.Fatalf("first watcher: ok=%v ev=%+v", ok, ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first watcher never received the write")
+	}
+	cancel()
+	deadline := time.After(2 * time.Second)
+	for closed := false; !closed; {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				closed = true
+			}
+		case <-deadline:
+			t.Fatal("cancelled watch did not close")
+		}
+	}
+
+	if _, err := s.Set(ctx, "k", "gap", TestData{Name: "gap"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	again, cancelAgain := context.WithCancel(ctx)
+	defer cancelAgain()
+	ch2, err := s.Watch(again, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev, ok := <-ch2:
+		if !ok {
+			t.Fatal("second watch closed")
+		}
+		t.Fatalf("second watcher received %s %s for a write made while nobody was watching", ev.EventType, ev.Name)
+	case <-time.After(400 * time.Millisecond):
+	}
+
+	if _, err := s.Set(ctx, "k", "after", TestData{Name: "after"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev, ok := <-ch2:
+		if !ok {
+			t.Fatal("second watch closed before the later write")
+		}
+		if ev.Err != nil || ev.Name != "after" {
+			t.Fatalf("got %s %q (err %v), want the write made after the second subscribe", ev.EventType, ev.Name, ev.Err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a write made after the second subscribe never arrived")
+	}
+}
+
+// A second Watch of a kind that already has a subscriber must catch the
+// existing watcher up, and must not hand the new watcher writes that finished
+// before it subscribed.
+func TestSecondWatchCatchesUpExistingWatcher(t *testing.T) {
+	ctx := context.Background()
+	s := newStore[TestData](t, nextNamespace())
+	defer s.Close()
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	first, err := s.Watch(watchCtx, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Set(ctx, "k", "before", TestData{Name: "before"}); err != nil {
+		t.Fatal(err)
+	}
+	// Subscribe the second watcher immediately, while the first may still be
+	// waiting on the drain. Catch-up has to publish that write to the first
+	// watcher and keep it away from the second.
+	second, err := s.Watch(watchCtx, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case ev, ok := <-first:
+		if !ok {
+			t.Fatal("first watch closed")
+		}
+		if ev.Err != nil || ev.Name != "before" {
+			t.Fatalf("first watcher got %s %q (err %v), want the write made before the second subscribe", ev.EventType, ev.Name, ev.Err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first watcher never received the write made before the second subscribe")
+	}
+	select {
+	case ev, ok := <-second:
+		if !ok {
+			t.Fatal("second watch closed")
+		}
+		t.Fatalf("second watcher received %s %s for a write that predates it", ev.EventType, ev.Name)
+	case <-time.After(400 * time.Millisecond):
+	}
+
+	if _, err := s.Set(ctx, "k", "after", TestData{Name: "after"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		ch   <-chan *store.Event[TestData]
+	}{{"first", first}, {"second", second}} {
+		select {
+		case ev, ok := <-tc.ch:
+			if !ok {
+				t.Fatalf("%s watch closed before the later write", tc.name)
+			}
+			if ev.Err != nil || ev.Name != "after" {
+				t.Fatalf("%s watcher got %s %q (err %v), want the write made after both subscribed", tc.name, ev.EventType, ev.Name, ev.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s watcher never received the write made after both subscribed", tc.name)
+		}
 	}
 }
 
@@ -1158,8 +1298,8 @@ INSERT INTO zestor_outbox(ns_id, kind, key, etype, value, at)
 VALUES ($1, 'k', 'stale', 'create', convert_to('{"name":"old","value":1}','UTF8'), now() - interval '1 hour')`, ns); err != nil {
 		t.Fatal(err)
 	}
-	// The insert notifies, which moves the cursor past the row, and the
-	// retention loop then deletes it.
+	// Nobody is watching, so the insert does not move the cursor. The
+	// retention loop jumps the cursor and then deletes the aged row.
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		var n int

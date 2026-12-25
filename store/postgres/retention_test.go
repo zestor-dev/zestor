@@ -59,8 +59,8 @@ RETURNING id`, ns, old).Scan(&second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Let the insert notifications finish moving the cursor before we put it
-	// back. A later move would treat the second row as consumed.
+	// Unwatched inserts no longer move the cursor. The sleep still covers a
+	// notification that arrives while the test is setting the cursor by hand.
 	time.Sleep(300 * time.Millisecond)
 
 	// Pretend only the first row has been consumed.
