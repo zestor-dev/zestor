@@ -35,6 +35,16 @@ func TestJSONUnmarshalInvalidInput(t *testing.T) {
 	}
 }
 
+func TestJSONUnmarshalNullPointer(t *testing.T) {
+	var got *sampleData
+	if err := (&JSON{}).Unmarshal([]byte("null"), &got); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+	if got != nil {
+		t.Fatalf("Unmarshal() = %#v, want nil", got)
+	}
+}
+
 func TestYAMLRoundTrip(t *testing.T) {
 	c := &YAML{}
 	want := sampleData{Name: "yaml", Value: 84}
@@ -56,6 +66,16 @@ func TestYAMLRoundTrip(t *testing.T) {
 func TestYAMLUnmarshalInvalidInput(t *testing.T) {
 	if err := (&YAML{}).Unmarshal([]byte("name: ["), &sampleData{}); err == nil {
 		t.Fatal("Unmarshal() error = nil, want error")
+	}
+}
+
+func TestYAMLUnmarshalNullPointer(t *testing.T) {
+	var got *sampleData
+	if err := (&YAML{}).Unmarshal([]byte("null\n"), &got); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+	if got != nil {
+		t.Fatalf("Unmarshal() = %#v, want nil", got)
 	}
 }
 

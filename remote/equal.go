@@ -27,18 +27,10 @@ func roundTrip[T any](c codec.Codec, v T) (T, error) {
 }
 
 // unmarshalAs decodes data into dest. Callers pass &v where v has the value
-// type. When that type is already a pointer, &v is a pointer to a nil
-// pointer. The codec version these modules require does not allocate that
-// pointer for protobuf, so it is allocated here and the value itself is
-// passed to Unmarshal.
+// type. When that type is already a pointer, dest is a pointer to a nil
+// pointer: the codec allocates a value for a non-null payload and leaves
+// dest nil for JSON or YAML null.
 func unmarshalAs[T any](c codec.Codec, data []byte, dest *T) error {
-	rv := reflect.ValueOf(dest).Elem()
-	if rv.Kind() == reflect.Pointer {
-		if rv.IsNil() {
-			rv.Set(reflect.New(rv.Type().Elem()))
-		}
-		return c.Unmarshal(data, rv.Interface())
-	}
 	return c.Unmarshal(data, dest)
 }
 

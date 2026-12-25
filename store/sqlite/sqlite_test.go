@@ -367,6 +367,68 @@ func TestProtobufPointerRoundTrip(t *testing.T) {
 	}
 }
 
+type ptrNote struct {
+	Title string `json:"title" yaml:"title"`
+}
+
+// A stored nil pointer must come back nil. Allocating before Unmarshal turns
+// JSON or YAML null into a non-nil zero value, which is a different stored
+// value from both a missing key and &ptrNote{}.
+func TestNilPointerRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		codec codec.Codec
+	}{
+		{"JSON", &codec.JSON{}},
+		{"YAML", &codec.YAML{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, err := sqlite.New[*ptrNote](ctx, sqlite.Options{
+				DSN:         dsn(t),
+				Codec:       tc.codec,
+				BusyTimeout: 5 * time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+
+			got, ok, err := s.Get(ctx, "notes", "missing")
+			if err != nil || ok || got != nil {
+				t.Fatalf("missing Get = %#v ok=%v err=%v, want nil, false, nil", got, ok, err)
+			}
+
+			if _, err := s.Set(ctx, "notes", "nil", nil); err != nil {
+				t.Fatal(err)
+			}
+			got, ok, err = s.Get(ctx, "notes", "nil")
+			if err != nil || !ok || got != nil {
+				t.Fatalf("stored nil Get = %#v ok=%v err=%v, want nil, true, nil", got, ok, err)
+			}
+
+			if _, err := s.Set(ctx, "notes", "zero", &ptrNote{}); err != nil {
+				t.Fatal(err)
+			}
+			got, ok, err = s.Get(ctx, "notes", "zero")
+			if err != nil || !ok || got == nil || *got != (ptrNote{}) {
+				t.Fatalf("zero Get = %#v ok=%v err=%v, want &ptrNote{}, true, nil", got, ok, err)
+			}
+
+			listed, err := s.List(ctx, "notes")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if listed["nil"] != nil {
+				t.Fatalf("List nil = %#v, want nil", listed["nil"])
+			}
+			if listed["zero"] == nil || *listed["zero"] != (ptrNote{}) {
+				t.Fatalf("List zero = %#v, want &ptrNote{}", listed["zero"])
+			}
+		})
+	}
+}
+
 // Watch's initial replay used to send from an unsynchronised goroutine while
 // cancel() closed the same channel, which panicked the process. The watch hub
 // makes the subscriber goroutine the only writer and closer of its channel.
