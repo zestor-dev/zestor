@@ -219,7 +219,7 @@ func WithEventTypes[T any](eventTypes ...EventType) WatchOption[T]
 
 ### WithBufferSize
 
-How many live events may be outstanding before the watch overflows (default: 128). The initial replay does not count.
+How many live events may be outstanding before the watch overflows (default: 128). The initial replay does not count. `BufferSize` is applied after replay finishes. Live events queued during replay are bounded by a safety cap well above `BufferSize`.
 
 ```go
 func WithBufferSize[T any](size int) WatchOption[T]

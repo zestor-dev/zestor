@@ -120,6 +120,7 @@ func Run(t *testing.T, cfg Config) {
 		{"WatchFiltersEventTypes", testWatchFiltersEventTypes},
 		{"WatchInitialReplay", testWatchInitialReplay},
 		{"WatchReplayLargerThanBuffer", testWatchReplayLargerThanBuffer},
+		{"WatchReplayLiveQueueIsCapped", testWatchReplayLiveQueueIsCapped},
 		{"WatchReplayPrecedesLive", testWatchReplayPrecedesLive},
 		{"WatchPreservesWriteOrder", testWatchPreservesWriteOrder},
 		{"WatchOverflowIsSignalled", testWatchOverflowIsSignalled},
@@ -836,6 +837,57 @@ func testWatchReplayPrecedesLive(t *testing.T, cfg Config) {
 		if state[key].Name != "new" {
 			t.Fatalf("round %d: the replayed value won: a consumer applying events in order ended up "+
 				"with %+v for %s, but the store holds the newer value", round, state[key], key)
+		}
+	}
+}
+
+// testWatchReplayLiveQueueIsCapped keeps the post-replay BufferSize grace
+// period, and still overflows instead of queueing live events without bound
+// while the consumer has not finished the snapshot.
+func testWatchReplayLiveQueueIsCapped(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	const replayN = 16
+	for i := range replayN {
+		mustSet(t, s, "k", fmt.Sprintf("k%02d", i), Value{Name: "v", N: i})
+	}
+
+	ch := watchCtx(t, cfg, s, "k",
+		store.WithInitialReplay[Value](),
+		store.WithBufferSize[Value](4),
+	)
+
+	// Default safety cap is 4096. Stay above BufferSize and above that cap.
+	for i := range 5000 {
+		mustSet(t, s, "k", fmt.Sprintf("live%04d", i), Value{Name: "live", N: i})
+	}
+
+	var replay, live int
+	deadline := time.After(cfg.eventDelay())
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatal("watch closed without overflow")
+			}
+			if ev.Err != nil {
+				if !errors.Is(ev.Err, store.ErrWatchOverflow) {
+					t.Fatalf("terminal err=%v, want overflow", ev.Err)
+				}
+				if replay != replayN {
+					t.Fatalf("replay delivered %d events, want %d", replay, replayN)
+				}
+				if live == 0 {
+					t.Fatal("overflow delivered no live events after replay")
+				}
+				return
+			}
+			if ev.Replay {
+				replay++
+				continue
+			}
+			live++
+		case <-deadline:
+			t.Fatalf("watch stuck after replay=%d live=%d", replay, live)
 		}
 	}
 }

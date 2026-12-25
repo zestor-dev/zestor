@@ -214,6 +214,11 @@ you already received.
 and the watch is **terminated rather than degraded**: you receive a final event
 with `EventType` `EventTypeError` and `Err` set to `store.ErrWatchOverflow`, and
 then the channel closes. The initial replay does not count toward the limit.
+`BufferSize` is applied after replay finishes, so a snapshot larger than the
+buffer can still be delivered in full. Live events that arrive while the
+consumer is still reading that snapshot are queued up to a safety cap well
+above `BufferSize`. Hitting the cap still ends the watch with
+`ErrWatchOverflow`; events are never dropped silently.
 
 ```go
 for event := range ch {

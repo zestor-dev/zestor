@@ -114,8 +114,12 @@ type Writer[T any] interface {
 //     letting it fall further behind: a final event with EventType
 //     EventTypeError and Err ErrWatchOverflow is delivered, then the channel
 //     is closed. The delivery channel holds one event past that count, and the
-//     initial replay does not count at all. Event type filters never suppress
-//     the terminal event.
+//     initial replay does not count at all. BufferSize is applied after replay
+//     finishes, so a consumer can drain a snapshot larger than the buffer.
+//     Live events that arrive during that drain are queued up to a safety cap
+//     well above BufferSize; hitting the cap still ends the watch with
+//     ErrWatchOverflow rather than growing without bound. Event type filters
+//     never suppress the terminal event.
 //
 //  4. Exactly-once close — the channel is closed exactly once, when ctx is
 //     cancelled, when the watch overflows, or when the store is closed. The
@@ -241,7 +245,7 @@ type WatchOption[T any] func(*WatchCfg[T])
 
 // DefaultWatchBufferSize is how many live events a watcher may have accepted
 // but not yet sent before the watch overflows. The initial replay does not
-// count against it.
+// count against it. BufferSize is applied after replay finishes.
 const DefaultWatchBufferSize = 128
 
 type WatchCfg[T any] struct {
@@ -251,6 +255,8 @@ type WatchCfg[T any] struct {
 	EventTypes map[EventType]struct{}
 	// how many live events may be outstanding before ErrWatchOverflow.
 	// 0 means DefaultWatchBufferSize. The initial replay does not count.
+	// BufferSize is applied after replay finishes. Live events queued during
+	// replay are bounded by a safety cap well above BufferSize.
 	BufferSize int
 }
 
