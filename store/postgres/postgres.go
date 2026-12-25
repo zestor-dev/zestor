@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -296,18 +295,10 @@ func (s *storePG[T]) seedOutboxCursor(ctx context.Context) error {
 	return nil
 }
 
-// unmarshalAs decodes data into dest. When the store's type is already a
-// pointer, &v is a pointer to a nil pointer. The codec module these builds
-// require does not allocate that pointer for protobuf, so it is allocated
-// here and Unmarshal receives the value itself.
+// unmarshalAs decodes data into dest. Stores call this with &v. When T is
+// already a pointer, dest is a pointer to a nil pointer: the codec allocates
+// a value for a non-null payload and leaves dest nil for JSON or YAML null.
 func unmarshalAs[T any](c codec.Codec, data []byte, dest *T) error {
-	rv := reflect.ValueOf(dest).Elem()
-	if rv.Kind() == reflect.Pointer {
-		if rv.IsNil() {
-			rv.Set(reflect.New(rv.Type().Elem()))
-		}
-		return c.Unmarshal(data, rv.Interface())
-	}
 	return c.Unmarshal(data, dest)
 }
 

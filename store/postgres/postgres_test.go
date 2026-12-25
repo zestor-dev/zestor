@@ -389,6 +389,47 @@ func TestProtobufPointerRoundTrip(t *testing.T) {
 	}
 }
 
+// A stored nil pointer must come back nil. Allocating before Unmarshal turns
+// JSON null into a non-nil zero value, which is a different stored value from
+// both a missing key and &TestData{}.
+func TestNilPointerRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	s := newStore[*TestData](t, nextNamespace())
+	defer s.Close()
+
+	got, ok, err := s.Get(ctx, "notes", "missing")
+	if err != nil || ok || got != nil {
+		t.Fatalf("missing Get = %#v ok=%v err=%v, want nil, false, nil", got, ok, err)
+	}
+
+	if _, err := s.Set(ctx, "notes", "nil", nil); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = s.Get(ctx, "notes", "nil")
+	if err != nil || !ok || got != nil {
+		t.Fatalf("stored nil Get = %#v ok=%v err=%v, want nil, true, nil", got, ok, err)
+	}
+
+	if _, err := s.Set(ctx, "notes", "zero", &TestData{}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = s.Get(ctx, "notes", "zero")
+	if err != nil || !ok || got == nil || *got != (TestData{}) {
+		t.Fatalf("zero Get = %#v ok=%v err=%v, want &TestData{}, true, nil", got, ok, err)
+	}
+
+	listed, err := s.List(ctx, "notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listed["nil"] != nil {
+		t.Fatalf("List nil = %#v, want nil", listed["nil"])
+	}
+	if listed["zero"] == nil || *listed["zero"] != (TestData{}) {
+		t.Fatalf("List zero = %#v, want &TestData{}", listed["zero"])
+	}
+}
+
 // A transaction can lock the row, let Delete observe it, then remove the row
 // before Delete's own delete runs. The old two-statement Delete still reported
 // existed=true and appended an outbox row.

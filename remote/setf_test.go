@@ -142,3 +142,48 @@ func TestProtobufPointerRoundTrip(t *testing.T) {
 		t.Fatalf("Get = %q, want protobuf", got.GetValue())
 	}
 }
+
+type ptrValue struct {
+	Name string `json:"name"`
+}
+
+// A stored nil pointer must come back nil through the client and the server.
+// Allocating before Unmarshal turns JSON null into a non-nil zero value.
+func TestNilPointerRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	backend := gomap.NewMemStore[*ptrValue](store.StoreOptions[*ptrValue]{})
+	t.Cleanup(func() { _ = backend.Close() })
+	client := serveClient(t, backend, &codec.JSON{})
+
+	got, ok, err := client.Get(ctx, "k", "missing")
+	if err != nil || ok || got != nil {
+		t.Fatalf("missing Get = %#v ok=%v err=%v, want nil, false, nil", got, ok, err)
+	}
+
+	if _, err := client.Set(ctx, "k", "nil", nil); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = client.Get(ctx, "k", "nil")
+	if err != nil || !ok || got != nil {
+		t.Fatalf("stored nil Get = %#v ok=%v err=%v, want nil, true, nil", got, ok, err)
+	}
+
+	if _, err := client.Set(ctx, "k", "zero", &ptrValue{}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = client.Get(ctx, "k", "zero")
+	if err != nil || !ok || got == nil || *got != (ptrValue{}) {
+		t.Fatalf("zero Get = %#v ok=%v err=%v, want &ptrValue{}, true, nil", got, ok, err)
+	}
+
+	listed, err := client.List(ctx, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listed["nil"] != nil {
+		t.Fatalf("List nil = %#v, want nil", listed["nil"])
+	}
+	if listed["zero"] == nil || *listed["zero"] != (ptrValue{}) {
+		t.Fatalf("List zero = %#v, want &ptrValue{}", listed["zero"])
+	}
+}
