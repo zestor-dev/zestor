@@ -103,7 +103,6 @@ func (h *Hub[T]) Subscribe(ctx context.Context, kind string, cfg *store.WatchCfg
 		kind:       kind,
 		eventTypes: cfg.EventTypes,
 		capacity:   capacity,
-		queueCap:   liveQueueCap(capacity),
 		ch:         make(chan *store.Event[T], 1),
 		notify:     make(chan struct{}, 1),
 		stop:       make(chan struct{}),
@@ -118,9 +117,6 @@ func (h *Hub[T]) Subscribe(ctx context.Context, kind string, cfg *store.WatchCfg
 			ev.Replay = true
 		}
 		s.replay = evs
-		// Live events may queue past BufferSize until replay finishes. The
-		// safety cap keeps that grace period from becoming an unbounded queue.
-		s.replaying = len(evs) > 0
 	}
 
 	h.mu.Lock()
@@ -244,24 +240,6 @@ type sub[T any] struct {
 	// terminal error, set together with failed.
 	failed  bool
 	failErr error
-	// replaying is true until the initial snapshot has been delivered.
-	// queueCap bounds incoming live events during that window. queueCapped
-	// means later live events were refused so the queue could not grow
-	// without bound; admit still applies BufferSize after replay.
-	replaying   bool
-	queueCap    int
-	queueCapped bool
-}
-
-// liveQueueCap is the memory backstop for live events queued during replay.
-// BufferSize still decides overflow after replay. The cap is large enough that
-// a normal snapshot drain on a busy kind keeps the grace period.
-func liveQueueCap(bufferSize int) int {
-	n := bufferSize * 32
-	if n < 4096 {
-		return 4096
-	}
-	return n
 }
 
 func (s *sub[T]) wants(et store.EventType) bool {
@@ -285,17 +263,8 @@ func (s *sub[T]) enqueue(ev *store.Event[T]) {
 		return
 	}
 	s.mu.Lock()
-	if s.overflowed || s.failed || s.queueCapped {
+	if s.overflowed || s.failed {
 		s.mu.Unlock()
-		return
-	}
-	if s.replaying && len(s.incoming) >= s.queueCap {
-		s.queueCapped = true
-		s.mu.Unlock()
-		select {
-		case s.notify <- struct{}{}:
-		default:
-		}
 		return
 	}
 	s.incoming = append(s.incoming, ev)
@@ -339,13 +308,11 @@ func (s *sub[T]) run(ctx context.Context) {
 	replay := s.replay
 	s.replay = nil
 	for _, ev := range replay {
+		s.admit()
 		if !s.sendReplay(ctx, ev) {
 			return
 		}
 	}
-	s.mu.Lock()
-	s.replaying = false
-	s.mu.Unlock()
 
 	var sending *store.Event[T]
 	for {
@@ -434,16 +401,16 @@ func (s *sub[T]) fail(err error) {
 	}
 }
 
-// sendReplay delivers one snapshot event. Live publishes may arrive while the
-// send is blocked; enqueue bounds that queue, and admit still waits until
-// replay has finished so BufferSize does not count against the snapshot drain.
+// sendReplay delivers one snapshot event. Live publishes are admitted while
+// the send is in progress, so BufferSize bounds that lag even before replay
+// finishes. Live events are not sent until replay is done.
 func (s *sub[T]) sendReplay(ctx context.Context, ev *store.Event[T]) bool {
 	for {
+		s.admit()
 		select {
 		case s.ch <- ev:
 			return true
 		case <-s.notify:
-			// A live publish arrived during replay. Keep sending the snapshot.
 		case <-ctx.Done():
 			return false
 		case <-s.stop:

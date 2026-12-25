@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -120,7 +121,9 @@ func Run(t *testing.T, cfg Config) {
 		{"WatchFiltersEventTypes", testWatchFiltersEventTypes},
 		{"WatchInitialReplay", testWatchInitialReplay},
 		{"WatchReplayLargerThanBuffer", testWatchReplayLargerThanBuffer},
-		{"WatchReplayLiveQueueIsCapped", testWatchReplayLiveQueueIsCapped},
+		{"WatchReplayLiveWithinBuffer", testWatchReplayLiveWithinBuffer},
+		{"WatchReplayLiveBurstOverflows", testWatchReplayLiveBurstOverflows},
+		{"WatchHugeBufferKeepsLiveEventsDuringReplay", testWatchHugeBufferKeepsLiveEventsDuringReplay},
 		{"WatchReplayPrecedesLive", testWatchReplayPrecedesLive},
 		{"WatchPreservesWriteOrder", testWatchPreservesWriteOrder},
 		{"WatchOverflowIsSignalled", testWatchOverflowIsSignalled},
@@ -841,24 +844,64 @@ func testWatchReplayPrecedesLive(t *testing.T, cfg Config) {
 	}
 }
 
-// testWatchReplayLiveQueueIsCapped keeps the post-replay BufferSize grace
-// period, and still overflows instead of queueing live events without bound
-// while the consumer has not finished the snapshot.
-func testWatchReplayLiveQueueIsCapped(t *testing.T, cfg Config) {
-	s := newStore(t, cfg)
-	const replayN = 16
-	for i := range replayN {
+func seedReplayKind(t *testing.T, s store.Store[Value], n int) {
+	t.Helper()
+	for i := range n {
 		mustSet(t, s, "k", fmt.Sprintf("k%02d", i), Value{Name: "v", N: i})
 	}
+}
 
+// Live writes that arrive during replay and stay within BufferSize must be
+// delivered after the snapshot, and the watch must stay open.
+func testWatchReplayLiveWithinBuffer(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	const (
+		replayN = 12
+		liveN   = 5
+	)
+	seedReplayKind(t, s, replayN)
 	ch := watchCtx(t, cfg, s, "k",
 		store.WithInitialReplay[Value](),
-		store.WithBufferSize[Value](4),
+		store.WithBufferSize[Value](8),
 	)
+	for i := range liveN {
+		mustSet(t, s, "k", fmt.Sprintf("live%d", i), Value{Name: "live", N: i})
+	}
 
-	// Default safety cap is 4096. Stay above BufferSize and above that cap.
-	for i := range 5000 {
-		mustSet(t, s, "k", fmt.Sprintf("live%04d", i), Value{Name: "live", N: i})
+	for i := range replayN + liveN {
+		ev := recv(t, cfg, ch)
+		if ev.Err != nil {
+			t.Fatalf("event %d terminated the watch: %v", i, ev.Err)
+		}
+		if i < replayN && !ev.Replay {
+			t.Fatalf("event %d is live, want replay first", i)
+		}
+		if i >= replayN && ev.Replay {
+			t.Fatalf("event %d is replay, want live", i)
+		}
+	}
+	mustSet(t, s, "k", "after", Value{Name: "after"})
+	if ev := recv(t, cfg, ch); ev.Err != nil || ev.Name != "after" {
+		t.Fatalf("watch did not stay live: %+v", ev)
+	}
+}
+
+// A live burst larger than BufferSize during an unread replay must overflow
+// after the snapshot, and must not deliver more live events than the buffer
+// allows.
+func testWatchReplayLiveBurstOverflows(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	const (
+		replayN = 16
+		buffer  = 4
+	)
+	seedReplayKind(t, s, replayN)
+	ch := watchCtx(t, cfg, s, "k",
+		store.WithInitialReplay[Value](),
+		store.WithBufferSize[Value](buffer),
+	)
+	for i := range 40 {
+		mustSet(t, s, "k", fmt.Sprintf("live%02d", i), Value{Name: "live", N: i})
 	}
 
 	var replay, live int
@@ -879,6 +922,9 @@ func testWatchReplayLiveQueueIsCapped(t *testing.T, cfg Config) {
 				if live == 0 {
 					t.Fatal("overflow delivered no live events after replay")
 				}
+				if live > buffer+1 {
+					t.Fatalf("delivered %d live events, BufferSize %d allows at most %d", live, buffer, buffer+1)
+				}
 				return
 			}
 			if ev.Replay {
@@ -889,6 +935,50 @@ func testWatchReplayLiveQueueIsCapped(t *testing.T, cfg Config) {
 		case <-deadline:
 			t.Fatalf("watch stuck after replay=%d live=%d", replay, live)
 		}
+	}
+}
+
+// A BufferSize large enough to overflow BufferSize*32 must not drop live
+// events or stop the watch. The old safety cap fell back to 4096 and then
+// refused later writes without reporting overflow.
+func testWatchHugeBufferKeepsLiveEventsDuringReplay(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	const (
+		replayN = 8
+		liveN   = 64
+	)
+	seedReplayKind(t, s, replayN)
+	ch := watchCtx(t, cfg, s, "k",
+		store.WithInitialReplay[Value](),
+		store.WithBufferSize[Value](math.MaxInt),
+	)
+	for i := range liveN {
+		mustSet(t, s, "k", fmt.Sprintf("live%02d", i), Value{Name: "live", N: i})
+	}
+
+	seenLive := 0
+	for i := range replayN + liveN {
+		ev := recv(t, cfg, ch)
+		if ev.Err != nil {
+			t.Fatalf("event %d terminated the watch: %v", i, ev.Err)
+		}
+		if i < replayN {
+			if !ev.Replay {
+				t.Fatalf("event %d is live, want replay first", i)
+			}
+			continue
+		}
+		if ev.Replay {
+			t.Fatalf("event %d is replay, want live", i)
+		}
+		seenLive++
+	}
+	if seenLive != liveN {
+		t.Fatalf("delivered %d live events, want %d", seenLive, liveN)
+	}
+	mustSet(t, s, "k", "after", Value{Name: "after"})
+	if ev := recv(t, cfg, ch); ev.Err != nil || ev.Name != "after" {
+		t.Fatalf("watch stopped after a huge BufferSize: %+v", ev)
 	}
 }
 

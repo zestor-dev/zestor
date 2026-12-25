@@ -143,41 +143,43 @@ func TestFailDeliversQueuedEventsThenCloses(t *testing.T) {
 	}
 }
 
-func TestLiveQueueCap(t *testing.T) {
-	if got := liveQueueCap(4); got != 4096 {
-		t.Fatalf("liveQueueCap(4)=%d, want 4096", got)
+func queuedLive(h *Hub[int]) (incoming, pending int, overflowed bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for s := range h.subs["k"] {
+		s.mu.Lock()
+		incoming = len(s.incoming)
+		pending = len(s.pending)
+		overflowed = s.overflowed
+		s.mu.Unlock()
 	}
-	if got := liveQueueCap(128); got != 4096 {
-		t.Fatalf("liveQueueCap(128)=%d, want 4096", got)
-	}
-	if got := liveQueueCap(200); got != 6400 {
-		t.Fatalf("liveQueueCap(200)=%d, want 6400", got)
+	return incoming, pending, overflowed
+}
+
+func snapshotHooks(n int) Hooks[int] {
+	return Hooks[int]{
+		Snapshot: func() ([]*store.Event[int], error) {
+			out := make([]*store.Event[int], n)
+			for i := range n {
+				out[i] = ev(i)
+			}
+			return out, nil
+		},
 	}
 }
 
-func TestReplayGraceThenBufferOverflow(t *testing.T) {
+func TestReplayLiveBurstWithinBuffer(t *testing.T) {
 	h := New[int]()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	defer h.Close()
 
 	const replayN = 8
-	ch, err := h.Subscribe(ctx, "k", &store.WatchCfg[int]{BufferSize: 4, Initial: true}, Hooks[int]{
-		Snapshot: func() ([]*store.Event[int], error) {
-			out := make([]*store.Event[int], replayN)
-			for i := range replayN {
-				out[i] = ev(i)
-			}
-			return out, nil
-		},
-	})
+	ch, err := h.Subscribe(ctx, "k", &store.WatchCfg[int]{BufferSize: 8, Initial: true}, snapshotHooks(replayN))
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Stay under the safety cap, but above BufferSize. Replay must still
-	// complete; overflow is decided afterwards.
-	for i := range 20 {
+	for i := range 5 {
 		h.Publish("k", ev(100+i))
 	}
 
@@ -191,8 +193,152 @@ func TestReplayGraceThenBufferOverflow(t *testing.T) {
 			t.Fatalf("timed out at replay event %d", i)
 		}
 	}
+	for i := range 5 {
+		select {
+		case got, ok := <-ch:
+			if !ok || got.Err != nil || got.Replay || got.Object != 100+i {
+				t.Fatalf("live event %d: ok=%v got=%+v", i, ok, got)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out at live event %d", i)
+		}
+	}
+}
 
-	var live int
+func TestReplayLiveBurstOverflowsAndBoundsQueue(t *testing.T) {
+	h := New[int]()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer h.Close()
+
+	const (
+		replayN = 8
+		buffer  = 4
+	)
+	ch, err := h.Subscribe(ctx, "k", &store.WatchCfg[int]{BufferSize: buffer, Initial: true}, snapshotHooks(replayN))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 200 {
+		h.Publish("k", ev(1000+i))
+	}
+
+	deadline := time.Now().Add(time.Second)
+	var incoming, pending int
+	var overflowed bool
+	for time.Now().Before(deadline) {
+		incoming, pending, overflowed = queuedLive(h)
+		if overflowed && incoming+pending <= buffer+1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !overflowed {
+		t.Fatal("live burst during unread replay did not overflow")
+	}
+	if incoming+pending > buffer+1 {
+		t.Fatalf("queued live events incoming=%d pending=%d, want at most %d", incoming, pending, buffer+1)
+	}
+
+	var replay, live int
+	wait := time.After(2 * time.Second)
+	for {
+		select {
+		case got, ok := <-ch:
+			if !ok {
+				t.Fatal("channel closed without overflow")
+			}
+			if got.Err != nil {
+				if !errors.Is(got.Err, store.ErrWatchOverflow) {
+					t.Fatalf("terminal err=%v, want overflow", got.Err)
+				}
+				if replay != replayN {
+					t.Fatalf("replay delivered %d events, want %d", replay, replayN)
+				}
+				if live == 0 {
+					t.Fatal("overflow delivered no live events after replay")
+				}
+				return
+			}
+			if got.Replay {
+				replay++
+				continue
+			}
+			live++
+		case <-wait:
+			t.Fatalf("watch stuck after replay=%d live=%d", replay, live)
+		}
+	}
+}
+
+func TestHugeBufferDoesNotDropLiveEventsDuringReplay(t *testing.T) {
+	h := New[int]()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer h.Close()
+
+	const (
+		replayN = 6
+		liveN   = 5000
+	)
+	ch, err := h.Subscribe(ctx, "k", &store.WatchCfg[int]{BufferSize: int(^uint(0) >> 1), Initial: true}, snapshotHooks(replayN))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range liveN {
+		h.Publish("k", ev(2000+i))
+	}
+
+	for i := range replayN {
+		select {
+		case got, ok := <-ch:
+			if !ok || got.Err != nil || !got.Replay || got.Object != i {
+				t.Fatalf("replay event %d: ok=%v got=%+v", i, ok, got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out at replay event %d", i)
+		}
+	}
+	for i := range liveN {
+		select {
+		case got, ok := <-ch:
+			if !ok || got.Err != nil || got.Replay || got.Object != 2000+i {
+				t.Fatalf("live event %d: ok=%v got=%+v", i, ok, got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out at live event %d", i)
+		}
+	}
+	h.Publish("k", ev(9000))
+	select {
+	case got, ok := <-ch:
+		if !ok || got.Err != nil || got.Object != 9000 {
+			t.Fatalf("watch dropped a later live event: ok=%v got=%+v", ok, got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watch stopped delivering after a large BufferSize replay")
+	}
+}
+
+func TestReplayOverflowDoesNotSkipTerminalError(t *testing.T) {
+	h := New[int]()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer h.Close()
+
+	ch, err := h.Subscribe(ctx, "k", &store.WatchCfg[int]{
+		BufferSize: 2,
+		Initial:    true,
+		EventTypes: map[store.EventType]struct{}{store.EventTypeCreate: {}},
+	}, snapshotHooks(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		h.Publish("k", ev(50+i))
+	}
+
 	deadline := time.After(2 * time.Second)
 	for {
 		select {
@@ -204,86 +350,10 @@ func TestReplayGraceThenBufferOverflow(t *testing.T) {
 				if !errors.Is(got.Err, store.ErrWatchOverflow) {
 					t.Fatalf("terminal err=%v, want overflow", got.Err)
 				}
-				if live == 0 {
-					t.Fatal("overflow delivered no live events after replay")
-				}
 				return
 			}
-			if got.Replay {
-				t.Fatal("live event marked replay")
-			}
-			live++
 		case <-deadline:
-			t.Fatal("watch never overflowed after replay")
-		}
-	}
-}
-
-func TestReplaySafetyCapBoundsIncoming(t *testing.T) {
-	h := New[int]()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	defer h.Close()
-
-	ch, err := h.Subscribe(ctx, "k", &store.WatchCfg[int]{BufferSize: 4, Initial: true}, Hooks[int]{
-		Snapshot: func() ([]*store.Event[int], error) {
-			out := make([]*store.Event[int], 4)
-			for i := range 4 {
-				out[i] = ev(i)
-			}
-			return out, nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cap := liveQueueCap(4)
-	for i := range cap + 500 {
-		h.Publish("k", ev(1000+i))
-	}
-
-	h.mu.Lock()
-	var queued int
-	var capped bool
-	for s := range h.subs["k"] {
-		s.mu.Lock()
-		queued = len(s.incoming)
-		capped = s.queueCapped
-		s.mu.Unlock()
-	}
-	h.mu.Unlock()
-	if queued > cap {
-		t.Fatalf("incoming queued %d live events, cap is %d", queued, cap)
-	}
-	if !capped {
-		t.Fatal("safety cap did not trip")
-	}
-
-	var replay, live int
-	deadline := time.After(3 * time.Second)
-	for {
-		select {
-		case got, ok := <-ch:
-			if !ok {
-				t.Fatal("channel closed without overflow")
-			}
-			if got.Err != nil {
-				if !errors.Is(got.Err, store.ErrWatchOverflow) {
-					t.Fatalf("terminal err=%v, want overflow", got.Err)
-				}
-				if replay != 4 {
-					t.Fatalf("replay delivered %d events, want 4", replay)
-				}
-				return
-			}
-			if got.Replay {
-				replay++
-				continue
-			}
-			live++
-		case <-deadline:
-			t.Fatalf("watch stuck after replay=%d live=%d", replay, live)
+			t.Fatal("filtered watch never reported overflow")
 		}
 	}
 }
