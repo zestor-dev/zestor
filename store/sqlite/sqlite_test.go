@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/zestor-dev/zestor/codec"
@@ -364,6 +365,69 @@ func TestProtobufPointerRoundTrip(t *testing.T) {
 	}
 	if res != store.SetUnchanged {
 		t.Fatalf("second Set = %s, want unchanged", res)
+	}
+}
+
+// A message with a map field used to encode differently from one call to the
+// next, so rewriting an equal message was stored and sent to watchers.
+func TestProtobufMapRewriteIsUnchanged(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s, err := sqlite.New[*structpb.Struct](ctx, sqlite.Options{
+		DSN:   dsn(t),
+		Codec: &codec.Protobuf{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	msg := func(e int) *structpb.Struct {
+		m, err := structpb.NewStruct(map[string]any{"a": 1, "b": 2, "c": 3, "d": 4, "e": e})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	if _, err := s.Set(ctx, "k", "a", msg(5)); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := s.Watch(ctx, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 30 {
+		res, err := s.Set(ctx, "k", "a", msg(5))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res != store.SetUnchanged {
+			t.Fatalf("Set = %s, want unchanged", res)
+		}
+		if err := s.SetMany(ctx, "k", map[string]*structpb.Struct{"a": msg(5)}); err != nil {
+			t.Fatal(err)
+		}
+		changed, err := s.SetFn(ctx, "k", "a", func(*structpb.Struct) (*structpb.Struct, error) {
+			return msg(5), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed {
+			t.Fatal("SetFn reported a change for an equal message")
+		}
+	}
+
+	// The first event has to be the first real change.
+	if _, err := s.Set(ctx, "k", "a", msg(6)); err != nil {
+		t.Fatal(err)
+	}
+	ev, ok := <-ch
+	if !ok || ev.Err != nil {
+		t.Fatalf("watch ended: ok=%v event=%+v", ok, ev)
+	}
+	if got := ev.Object.GetFields()["e"].GetNumberValue(); got != 6 {
+		t.Fatalf("first event has e=%v, want 6", got)
 	}
 }
 

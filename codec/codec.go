@@ -8,7 +8,9 @@ package codec
 //
 // Marshal may encode one value differently on each call.
 // Unmarshal(Marshal(v)) must still produce a value equal to v. Remote
-// compare-and-set compares those values, not the bytes.
+// compare-and-set compares those values, not the bytes. SQLite and Postgres
+// stores without a CompareFn do compare the bytes, so an encoding that varies
+// makes them report an unchanged write as an update.
 type Codec interface {
 	Marshal(v any) ([]byte, error)
 	Unmarshal(data []byte, v any) error

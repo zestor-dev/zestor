@@ -7,6 +7,12 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// Protobuf encodes protocol buffer messages.
+//
+// Marshal is deterministic: equal messages encode to the same bytes, including
+// their map fields. The SQL stores compare encodings to detect an unchanged
+// write. Protobuf does not promise the same bytes across library versions, so
+// use a CompareFn with proto.Equal where that matters.
 type Protobuf struct {
 }
 
@@ -15,7 +21,7 @@ func (p *Protobuf) Marshal(v any) ([]byte, error) {
 	if !ok || nilMessage(msg) {
 		return nil, fmt.Errorf("protobuf: value must implement proto.Message")
 	}
-	return proto.Marshal(msg)
+	return proto.MarshalOptions{Deterministic: true}.Marshal(msg)
 }
 
 func (p *Protobuf) Unmarshal(data []byte, v any) error {
