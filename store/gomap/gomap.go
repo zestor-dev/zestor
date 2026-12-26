@@ -141,6 +141,8 @@ func (s *memStore[T]) List(ctx context.Context, kind string, filters ...store.Fi
 	if err := requireKind(kind); err != nil {
 		return nil, err
 	}
+	// Filters run under the read lock. A nested write always deadlocks; a
+	// nested read does if a writer is waiting.
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {

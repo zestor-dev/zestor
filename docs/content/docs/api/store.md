@@ -31,6 +31,8 @@ type Reader[T any] interface {
 }
 ```
 
+A `List` filter must not call back into the store. `List` may hold a lock or a database connection while filters run, so a nested call can deadlock. On `gomap`, a nested write always does.
+
 ### Writer[T any]
 
 Write access to the store.
@@ -45,6 +47,8 @@ type Writer[T any] interface {
 ```
 
 `SetFn` must leave its argument and every value reachable from it unchanged. Copy nested slices, maps, and pointers before editing them. A struct assignment copies a slice header and still shares the backing array. On `gomap`, the callback receives the stored value itself, so an in-place edit mutates the store even when the callback returns an error or validation rejects the result.
+
+`SetFn`, `ValidateFunc`, and `CompareFunc` run during a write. They must not call back into the store.
 
 ### Watcher[T any]
 
@@ -140,7 +144,7 @@ type KeyValue[T any] struct {
 
 ### FilterFunc[T any]
 
-Filter function for `List()`.
+Filter function for `List()`. It must not call back into the store: `List` may hold a lock or a database connection while filters run, so a nested call can deadlock. On `gomap`, a nested write always does.
 
 ```go
 type FilterFunc[T any] func(key string, val T) bool
@@ -159,7 +163,7 @@ type StoreOptions[T any] struct {
 
 ### CompareFunc[T any]
 
-Compares two values for equality. Returns `true` if equal.
+Compares two values for equality. Returns `true` if equal. It runs during a write and must not call back into the store.
 
 ```go
 type CompareFunc[T any] func(prev, new T) bool
@@ -167,7 +171,7 @@ type CompareFunc[T any] func(prev, new T) bool
 
 ### ValidateFunc[T any]
 
-Validates a value before write. Returns error to reject.
+Validates a value before write. Returns error to reject. It runs during a write and must not call back into the store.
 
 ```go
 type ValidateFunc[T any] func(v T) error
