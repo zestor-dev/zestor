@@ -308,7 +308,6 @@ func (s *sub[T]) run(ctx context.Context) {
 	replay := s.replay
 	s.replay = nil
 	for _, ev := range replay {
-		s.admit()
 		if !s.sendReplay(ctx, ev) {
 			return
 		}
