@@ -6,7 +6,7 @@ require (
 	github.com/zestor-dev/zestor v0.0.6
 	github.com/zestor-dev/zestor/codec v0.0.6
 	google.golang.org/protobuf v1.36.12
-	modernc.org/sqlite v1.62.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
