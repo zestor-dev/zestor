@@ -214,6 +214,10 @@ you already received.
 and the watch is **terminated rather than degraded**: you receive a final event
 with `EventType` `EventTypeError` and `Err` set to `store.ErrWatchOverflow`, and
 then the channel closes. The initial replay does not count toward the limit.
+Live events that arrive while the snapshot is still being delivered do count.
+A snapshot larger than the buffer can still be delivered in full; a live burst
+larger than `BufferSize` during that drain ends the watch with
+`ErrWatchOverflow` after the replay.
 
 ```go
 for event := range ch {

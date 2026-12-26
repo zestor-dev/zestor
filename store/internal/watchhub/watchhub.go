@@ -308,12 +308,7 @@ func (s *sub[T]) run(ctx context.Context) {
 	replay := s.replay
 	s.replay = nil
 	for _, ev := range replay {
-		select {
-		case s.ch <- ev:
-		case <-ctx.Done():
-			return
-		case <-s.stop:
-			s.reportClosed(ctx)
+		if !s.sendReplay(ctx, ev) {
 			return
 		}
 	}
@@ -402,6 +397,25 @@ func (s *sub[T]) fail(err error) {
 	select {
 	case s.notify <- struct{}{}:
 	default:
+	}
+}
+
+// sendReplay delivers one snapshot event. Live publishes are admitted while
+// the send is in progress, so BufferSize bounds that lag even before replay
+// finishes. Live events are not sent until replay is done.
+func (s *sub[T]) sendReplay(ctx context.Context, ev *store.Event[T]) bool {
+	for {
+		s.admit()
+		select {
+		case s.ch <- ev:
+			return true
+		case <-s.notify:
+		case <-ctx.Done():
+			return false
+		case <-s.stop:
+			s.reportClosed(ctx)
+			return false
+		}
 	}
 }
 

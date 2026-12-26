@@ -147,21 +147,22 @@ func TestWatchReplayFinishesBeforeLiveOverflow(t *testing.T) {
 
 	wctx, cancel := context.WithCancel(ctx)
 	t.Cleanup(cancel)
-	ch, err := client.Watch(wctx, "k", store.WithInitialReplay[storetest.Value](), store.WithBufferSize[storetest.Value](1))
+	const buffer = 1
+	ch, err := client.Watch(wctx, "k", store.WithInitialReplay[storetest.Value](), store.WithBufferSize[storetest.Value](buffer))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Leave the snapshot unread, then write more live events than BufferSize.
-	// Replay must still arrive in full before overflow.
-	time.Sleep(300 * time.Millisecond)
+	// Replay must still arrive in full before overflow. BufferSize 1 may
+	// deliver one live event, or two because the delivery channel holds one
+	// event past that count.
 	for i := 1; i <= 3; i++ {
 		key := fmt.Sprintf("live%d", i)
 		if _, err := s.Set(ctx, "k", key, storetest.Value{Name: key, N: i}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	time.Sleep(200 * time.Millisecond)
 
 	var replay, live int
 	deadline := time.After(3 * time.Second)
@@ -178,8 +179,8 @@ func TestWatchReplayFinishesBeforeLiveOverflow(t *testing.T) {
 				if replay != n {
 					t.Fatalf("replay delivered %d events, want %d before overflow", replay, n)
 				}
-				if live != 1 {
-					t.Fatalf("live delivered %d events, want 1 before overflow", live)
+				if live < 1 || live > buffer+1 {
+					t.Fatalf("live delivered %d events, want 1..%d before overflow", live, buffer+1)
 				}
 				return
 			}
