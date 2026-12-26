@@ -138,6 +138,8 @@ All operations are protected by `sync.RWMutex`:
 - **Read operations** (Get, List, Count, Keys, Values): Use read lock (concurrent)
 - **Write operations** (Set, Delete, SetFn, SetMany): Use write lock (exclusive)
 
+`List` filters run under the read lock; `SetFn`, validators, and comparators run under the write lock. They must not call back into the store.
+
 ```go
 // Safe to call from multiple goroutines
 var wg sync.WaitGroup

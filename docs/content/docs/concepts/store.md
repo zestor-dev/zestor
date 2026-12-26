@@ -116,7 +116,7 @@ CompareFn: func(prev, new User) bool {
 
 ### ValidateFns
 
-Per-kind validation functions run before any write operation. If validation fails, the write is rejected.
+Per-kind validation functions run before any write operation. If validation fails, the write is rejected. A validator, comparator, `SetFn`, or `List` filter must not call back into the store.
 
 ```go
 ValidateFns: map[string]store.ValidateFunc[User]{

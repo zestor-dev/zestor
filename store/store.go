@@ -31,6 +31,10 @@ var (
 // Reader provides read-only access to the store.
 type Reader[T any] interface {
 	Get(ctx context.Context, kind, key string) (val T, ok bool, err error)
+	// List returns the entries of kind that pass every filter. A filter must
+	// not call back into the store: List may hold a lock or a database
+	// connection while filters run, so a nested call can deadlock. On gomap,
+	// a nested write always does.
 	List(ctx context.Context, kind string, filter ...FilterFunc[T]) (map[string]T, error)
 	Count(ctx context.Context, kind string) (int, error)
 	// Keys returns the keys of kind. The order is unspecified: it can differ
@@ -204,6 +208,9 @@ type KeyValue[T any] struct {
 	Value T
 }
 
+// FilterFunc decides whether List keeps one entry. It must not call back into
+// the store: List may hold a lock or a database connection while filters run,
+// so a nested call can deadlock. On gomap, a nested write always does.
 type FilterFunc[T any] func(key string, val T) bool
 
 // Event is read-only. Subscribers of the same write share one event, so
@@ -285,8 +292,12 @@ type StoreOptions[T any] struct {
 	ValidateFns map[string]ValidateFunc[T]
 }
 
+// ValidateFunc rejects a value before it is written. It runs during the write,
+// so it must not call back into the store.
 type ValidateFunc[T any] func(v T) error
 
+// CompareFunc reports whether a write is unchanged. It runs during the write,
+// so it must not call back into the store.
 type CompareFunc[T any] func(prev, new T) bool
 
 func DefaultCompareFunc[T any](prev, new T) bool {
