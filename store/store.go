@@ -270,6 +270,9 @@ func WithInitialReplay[T any]() WatchOption[T] {
 	}
 }
 
+// WithEventTypes limits the watch, including its initial replay, to the given
+// types. Without the option every type is delivered. With no arguments no data
+// event is, only the terminal EventTypeError, which is never filtered.
 func WithEventTypes[T any](eventTypes ...EventType) WatchOption[T] {
 	return func(w *WatchCfg[T]) {
 		if w.EventTypes == nil {

@@ -215,7 +215,7 @@ func WithInitialReplay[T any]() WatchOption[T]
 
 ### WithEventTypes
 
-Filter to specific event types.
+Filter to specific event types, including in the initial replay. Without this option every type is delivered. With no arguments no data event is delivered, only the terminal `EventTypeError`, which is never filtered.
 
 ```go
 func WithEventTypes[T any](eventTypes ...EventType) WatchOption[T]

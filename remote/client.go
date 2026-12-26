@@ -384,6 +384,10 @@ func (c *Client[T]) SetMany(ctx context.Context, kind string, values map[string]
 		return err
 	}
 	defer c.done()
+	// The empty batch below never reaches the server, which checks the kind.
+	if kind == "" {
+		return store.ErrKindRequired
+	}
 	if len(values) == 0 {
 		return nil
 	}
