@@ -1317,34 +1317,56 @@ func (s *storePG[T]) Watch(ctx context.Context, kind string, opts ...store.Watch
 	// that finished before it subscribed. A kind nobody is watching can skip
 	// the decode and jump the cursor to the newest committed id instead.
 	// Unwatched notifications leave that cursor behind on purpose.
-	watching := s.hub.Watching(kind)
-	if watching {
-		if err := s.catchUpLocked(opCtx, c, kind); err != nil {
+	//
+	// With a replay, the cursor and the snapshot are read in one REPEATABLE
+	// READ transaction, so both describe the same committed state. As separate
+	// statements, a write that committed between them would be in the snapshot
+	// and also ahead of the cursor, and the watcher would receive it twice, or
+	// see its replayed value followed by an older one.
+	var q querier = s.pool
+	if cfg.Initial {
+		tx, err := s.pool.BeginTx(opCtx, pgx.TxOptions{
+			IsoLevel:   pgx.RepeatableRead,
+			AccessMode: pgx.ReadOnly,
+		})
+		if err != nil {
 			return nil, err
 		}
-	} else if err := s.advanceCursorLocked(opCtx, c, kind); err != nil {
+		defer func() { _ = tx.Rollback(opCtx) }()
+		q = tx
+	}
+	if s.hub.Watching(kind) {
+		if err := s.catchUpLocked(opCtx, q, c, kind); err != nil {
+			return nil, err
+		}
+	} else if err := s.advanceCursorLocked(opCtx, q, c, kind); err != nil {
 		return nil, err
 	}
 
 	ch, err := s.hub.Subscribe(ctx, kind, cfg, watchhub.Hooks[T]{
 		Snapshot: func() ([]*store.Event[T], error) {
-			return s.snapshot(opCtx, kind)
+			return s.snapshot(opCtx, q, kind)
 		},
 	})
 	if err != nil {
 		return nil, err
 	}
-	if !watching {
-		// A write can commit after the cursor jump and notify while this kind
-		// still has no subscriber. That notification is ignored, so the new
-		// watcher drains once itself.
-		s.launchDrain(s.listenCtx, kind)
-	}
+	// A write can commit after the cursor was read and notify while this kind
+	// has no subscriber. That notification is ignored, so the new watcher
+	// drains once itself. This holds even if the kind had a watcher above: it
+	// may have left before this one was registered.
+	s.launchDrain(s.listenCtx, kind)
 	return ch, nil
 }
 
-func (s *storePG[T]) snapshot(ctx context.Context, kind string) ([]*store.Event[T], error) {
-	rows, err := s.pool.Query(ctx,
+// querier is the read side shared by the pool and a transaction.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (s *storePG[T]) snapshot(ctx context.Context, q querier, kind string) ([]*store.Event[T], error) {
+	rows, err := q.Query(ctx,
 		`SELECT key, value FROM zestor_kv WHERE ns_id=$1 AND kind=$2 ORDER BY key`, s.ns, kind)
 	if err != nil {
 		return nil, err
@@ -1389,16 +1411,16 @@ func (s *storePG[T]) signalListenReady() {
 // c.mu for the whole call, which is what keeps a batch from being published
 // into a subscription created while it was being read.
 //
-// The rows are fully collected and the connection released before publishing,
-// so the hub lock is never held across I/O.
-func (s *storePG[T]) drainBatchLocked(ctx context.Context, c *kindCursor, kind string) (bool, error) {
+// The rows are fully collected before publishing, so the hub lock is never held
+// across I/O.
+func (s *storePG[T]) drainBatchLocked(ctx context.Context, q querier, c *kindCursor, kind string) (bool, error) {
 	cursor := s.startID
 	if c.seen {
 		cursor = c.lastID
 	}
 
 	qctx, qcancel := s.bound(ctx)
-	rows, err := s.pool.Query(qctx, `
+	rows, err := q.Query(qctx, `
 SELECT id, key, etype, value
   FROM zestor_outbox
  WHERE ns_id=$1 AND kind=$2 AND id > $3
@@ -1468,15 +1490,15 @@ SELECT id, key, etype, value
 }
 
 // catchUpLocked drains kind to exhaustion. The caller must hold c.mu and keep
-// holding it through Subscribe: on return, everything committed so far has been
+// holding it through Subscribe: on return, everything visible to q has been
 // handed to the subscribers that already exist, and no drain of this kind can
 // publish again until the lock is released.
-func (s *storePG[T]) catchUpLocked(ctx context.Context, c *kindCursor, kind string) error {
+func (s *storePG[T]) catchUpLocked(ctx context.Context, q querier, c *kindCursor, kind string) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		more, err := s.drainBatchLocked(ctx, c, kind)
+		more, err := s.drainBatchLocked(ctx, q, c, kind)
 		if err != nil {
 			return err
 		}
@@ -1495,10 +1517,10 @@ func (s *storePG[T]) triggerDrain(ctx context.Context, kind string) {
 	}
 }
 
-// advanceCursorLocked moves kind's cursor to the newest committed outbox row.
+// advanceCursorLocked moves kind's cursor to the newest outbox row visible to q.
 // The caller holds c.mu. Writers in a namespace commit in id order, so a
 // committed max cannot leave an older row still in flight.
-func (s *storePG[T]) advanceCursorLocked(ctx context.Context, c *kindCursor, kind string) error {
+func (s *storePG[T]) advanceCursorLocked(ctx context.Context, q querier, c *kindCursor, kind string) error {
 	cursor := s.startID
 	if c.seen {
 		cursor = c.lastID
@@ -1506,7 +1528,7 @@ func (s *storePG[T]) advanceCursorLocked(ctx context.Context, c *kindCursor, kin
 	qctx, cancel := s.bound(ctx)
 	defer cancel()
 	var maxID int64
-	err := s.pool.QueryRow(qctx, `
+	err := q.QueryRow(qctx, `
 SELECT COALESCE(MAX(id), $3)
   FROM zestor_outbox
  WHERE ns_id = $1 AND kind = $2 AND id > $3`, s.ns, kind, cursor).Scan(&maxID)
@@ -1559,7 +1581,7 @@ SELECT DISTINCT kind FROM zestor_outbox
 		c.mu.Lock()
 		var advErr error
 		if !s.hub.Watching(kind) {
-			advErr = s.advanceCursorLocked(ctx, c, kind)
+			advErr = s.advanceCursorLocked(ctx, s.pool, c, kind)
 		}
 		c.mu.Unlock()
 		if advErr != nil {
@@ -1591,7 +1613,7 @@ func (s *storePG[T]) launchDrain(ctx context.Context, kind string) {
 			c := s.cursor(kind)
 			for ctx.Err() == nil {
 				c.mu.Lock()
-				more, err := s.drainBatchLocked(ctx, c, kind)
+				more, err := s.drainBatchLocked(ctx, s.pool, c, kind)
 				c.mu.Unlock()
 				if err != nil {
 					select {
