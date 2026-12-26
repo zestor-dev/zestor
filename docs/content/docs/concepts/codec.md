@@ -80,6 +80,8 @@ s, _ := sqlite.New[*pb.User](sqlite.Options{
 - Values must implement `proto.Message`
 - Requires `.proto` schema files
 
+Encoding is deterministic, map fields included, so writing an equal message again is reported as unchanged on `sqlite` and `postgres`. Protobuf does not promise the same bytes across library versions: after an upgrade, an equal message can be written once more as an update. Set a `CompareFn` that uses `proto.Equal` to compare messages instead of bytes.
+
 **Pros:**
 - Compact binary format
 - Very fast serialization

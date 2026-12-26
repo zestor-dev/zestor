@@ -1,8 +1,10 @@
 package codec
 
 import (
+	"bytes"
 	"testing"
 
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -127,5 +129,31 @@ func TestProtobufUnmarshalPointerToMessagePointer(t *testing.T) {
 	}
 	if got == nil || got.GetValue() != want.GetValue() {
 		t.Fatalf("Unmarshal() = %#v, want %q", got, want.GetValue())
+	}
+}
+
+// Protobuf randomizes map order unless told otherwise. The SQL stores compare
+// encodings, so equal messages have to encode to equal bytes.
+func TestProtobufMarshalIsDeterministic(t *testing.T) {
+	c := &Protobuf{}
+	msg := func() *structpb.Struct {
+		s, err := structpb.NewStruct(map[string]any{"a": 1, "b": 2, "c": 3, "d": 4, "e": 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	want, err := c.Marshal(msg())
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	for i := range 100 {
+		got, err := c.Marshal(msg())
+		if err != nil {
+			t.Fatalf("Marshal() error = %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Marshal() call %d = %x, want %x", i, got, want)
+		}
 	}
 }
