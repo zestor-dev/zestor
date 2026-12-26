@@ -886,19 +886,17 @@ func testWatchReplayLiveWithinBuffer(t *testing.T, cfg Config) {
 	}
 }
 
-// A live burst larger than BufferSize during an unread replay must overflow
-// after the snapshot, and must not deliver more live events than the buffer
-// allows.
+// A live burst larger than BufferSize during replay must still deliver the
+// snapshot in full, then end with overflow. The number of live events before
+// that overflow is not a portable bound: a remote server and client can keep
+// handing events along while the writes are still in flight.
 func testWatchReplayLiveBurstOverflows(t *testing.T, cfg Config) {
 	s := newStore(t, cfg)
-	const (
-		replayN = 16
-		buffer  = 4
-	)
+	const replayN = 16
 	seedReplayKind(t, s, replayN)
 	ch := watchCtx(t, cfg, s, "k",
 		store.WithInitialReplay[Value](),
-		store.WithBufferSize[Value](buffer),
+		store.WithBufferSize[Value](4),
 	)
 	for i := range 40 {
 		mustSet(t, s, "k", fmt.Sprintf("live%02d", i), Value{Name: "live", N: i})
@@ -919,15 +917,12 @@ func testWatchReplayLiveBurstOverflows(t *testing.T, cfg Config) {
 				if replay != replayN {
 					t.Fatalf("replay delivered %d events, want %d", replay, replayN)
 				}
-				if live == 0 {
-					t.Fatal("overflow delivered no live events after replay")
-				}
-				if live > buffer+1 {
-					t.Fatalf("delivered %d live events, BufferSize %d allows at most %d", live, buffer, buffer+1)
-				}
 				return
 			}
 			if ev.Replay {
+				if live != 0 {
+					t.Fatal("replay event arrived after a live event")
+				}
 				replay++
 				continue
 			}
