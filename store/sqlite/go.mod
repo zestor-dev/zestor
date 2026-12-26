@@ -3,8 +3,8 @@ module github.com/zestor-dev/zestor/store/sqlite
 go 1.26.0
 
 require (
-	github.com/zestor-dev/zestor v0.0.6
-	github.com/zestor-dev/zestor/codec v0.0.6
+	github.com/zestor-dev/zestor v0.0.7
+	github.com/zestor-dev/zestor/codec v0.0.7
 	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.62.0
 )
