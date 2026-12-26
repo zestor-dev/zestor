@@ -119,6 +119,7 @@ func Run(t *testing.T, cfg Config) {
 		{"WatchRequiresKind", testWatchRequiresKind},
 		{"WatchDeliversAllEventTypes", testWatchDeliversAllEventTypes},
 		{"WatchFiltersEventTypes", testWatchFiltersEventTypes},
+		{"WatchEmptyTypeFilterMatchesNothing", testWatchEmptyTypeFilterMatchesNothing},
 		{"WatchInitialReplay", testWatchInitialReplay},
 		{"WatchReplayLargerThanBuffer", testWatchReplayLargerThanBuffer},
 		{"WatchReplayLiveWithinBuffer", testWatchReplayLiveWithinBuffer},
@@ -566,6 +567,9 @@ func testWritesRequireKind(t *testing.T, cfg Config) {
 	if err := s.SetMany(ctx, "", map[string]Value{"a": {Name: "a"}}); !errors.Is(err, store.ErrKindRequired) {
 		t.Errorf("SetMany with an empty kind returned %v, want ErrKindRequired", err)
 	}
+	if err := s.SetMany(ctx, "", nil); !errors.Is(err, store.ErrKindRequired) {
+		t.Errorf("SetMany with an empty kind and no values returned %v, want ErrKindRequired", err)
+	}
 	if _, err := s.SetFn(ctx, "", "a", func(v Value) (Value, error) { return v, nil }); !errors.Is(err, store.ErrKindRequired) {
 		t.Errorf("SetFn with an empty kind returned %v, want ErrKindRequired", err)
 	}
@@ -695,6 +699,21 @@ func testWatchFiltersEventTypes(t *testing.T, cfg Config) {
 	ev := recv(t, cfg, ch)
 	if ev.EventType != store.EventTypeDelete {
 		t.Fatalf("first delivered event is %s, want only delete events", ev.EventType)
+	}
+	expectNoEvent(t, cfg, ch)
+}
+
+// WithEventTypes with no arguments is a filter that matches nothing. It is not
+// the same as leaving the option out.
+func testWatchEmptyTypeFilterMatchesNothing(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	mustSet(t, s, "k", "a", Value{Name: "a", N: 1})
+	ch := watchCtx(t, cfg, s, "k", store.WithInitialReplay[Value](), store.WithEventTypes[Value]())
+
+	mustSet(t, s, "k", "a", Value{Name: "a", N: 2})
+	mustSet(t, s, "k", "b", Value{Name: "b", N: 1})
+	if _, _, err := s.Delete(context.Background(), "k", "a"); err != nil {
+		t.Fatal(err)
 	}
 	expectNoEvent(t, cfg, ch)
 }

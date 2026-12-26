@@ -38,9 +38,10 @@ func (c *Client[T]) Watch(ctx context.Context, kind string, opts ...store.WatchO
 			req.EventTypes = append(req.EventTypes, pt)
 		}
 	}
-	// Only the error type was asked for, so no data event may arrive. An empty
-	// list would mean all types; UNSPECIFIED matches none.
-	if len(cfg.EventTypes) > 0 && len(req.EventTypes) == 0 {
+	// A filter was set but names no data event: it is empty, or asks only for
+	// the error type. An empty list would mean all types to the server;
+	// UNSPECIFIED matches none. A nil map means no filter was set.
+	if cfg.EventTypes != nil && len(req.EventTypes) == 0 {
 		req.EventTypes = []storev1.EventType{storev1.EventType_EVENT_TYPE_UNSPECIFIED}
 	}
 
