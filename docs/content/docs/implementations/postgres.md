@@ -96,7 +96,7 @@ The store creates (if missing):
 
 - **`zestor_kv`**: `(ns_id, kind, key)` primary key, `value BYTEA`, `version`, `updated_at`
 - **`zestor_outbox`**: append-only rows with `etype` in `create` / `update` / `delete`
-- **Trigger** on `zestor_outbox` → `pg_notify('zestor_events_v2', '<ns_id>|<kind>')`. The payload deliberately omits the key, so keys of any content or length are safe; only a kind approaching 8000 bytes would exceed PostgreSQL's NOTIFY limit
+- **Trigger** on `zestor_outbox` → `pg_notify('zestor_events_v2', '<ns_id>|<kind>')`. The payload deliberately omits the key. Kinds and keys are limited to 1024 bytes each, which keeps the payload under PostgreSQL's NOTIFY limit and the index entries under its B-tree limit
 
 Exact DDL is applied inside `New`. Once the tables and the notify trigger exist, opening another store does not rebuild them, so it does not lock writers. Set `OutboxRetention` to delete consumed rows older than that age. Rows this store has not read yet are kept. Another process that is still behind the deleted rows will miss them, so choose an age longer than any consumer's lag.
 

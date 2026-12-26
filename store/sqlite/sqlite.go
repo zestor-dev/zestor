@@ -367,6 +367,9 @@ func (s *sqLiteStore[T]) Set(ctx context.Context, kind, key string, value T) (st
 		return store.SetUnchanged, err
 	}
 	defer s.done()
+	if err := store.CheckName(kind, key); err != nil {
+		return store.SetUnchanged, err
+	}
 	if err := s.validate(kind, value); err != nil {
 		return store.SetUnchanged, err
 	}
@@ -512,6 +515,9 @@ func (s *sqLiteStore[T]) SetMany(ctx context.Context, kind string, values map[st
 		return err
 	}
 	defer s.done()
+	if err := store.CheckName(kind, ""); err != nil {
+		return err
+	}
 	if len(values) == 0 {
 		return nil
 	}
@@ -519,6 +525,9 @@ func (s *sqLiteStore[T]) SetMany(ctx context.Context, kind string, values map[st
 	// Validate the whole batch before touching the database, so a rejected
 	// batch writes nothing.
 	for _, k := range keys {
+		if err := store.CheckName(kind, k); err != nil {
+			return err
+		}
 		if err := s.validate(kind, values[k]); err != nil {
 			return err
 		}

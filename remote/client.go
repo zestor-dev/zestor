@@ -388,6 +388,9 @@ func (c *Client[T]) SetMany(ctx context.Context, kind string, values map[string]
 	if kind == "" {
 		return store.ErrKindRequired
 	}
+	if err := store.CheckName(kind, ""); err != nil {
+		return err
+	}
 	if len(values) == 0 {
 		return nil
 	}

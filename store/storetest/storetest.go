@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"testing"
@@ -110,6 +111,7 @@ func Run(t *testing.T, cfg Config) {
 		{"ReadersAgree", testReadersAgree},
 		{"KindsAreIsolated", testKindsAreIsolated},
 		{"WritesRequireKind", testWritesRequireKind},
+		{"WritesRejectLongNames", testWritesRejectLongNames},
 		{"EmptyKindIsGoneAfterDelete", testEmptyKindIsGoneAfterDelete},
 
 		// --- context (C2) -----------------------------------------------
@@ -553,6 +555,57 @@ func testKindsAreIsolated(t *testing.T, cfg Config) {
 	if _, ok, _ := s.Get(ctx, "b", "same"); !ok {
 		t.Error("deleting from one kind removed the same key from another")
 	}
+}
+
+// The limits are the same everywhere, so a name that works on one backend works
+// on all of them. A name at the limit has to survive a write and a watch.
+func testWritesRejectLongNames(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	ctx := context.Background()
+	kind, key := longName(store.MaxKindLen), longName(store.MaxKeyLen)
+
+	ch := watchCtx(t, cfg, s, kind)
+	mustSet(t, s, kind, key, Value{Name: "a", N: 1})
+	if ev := recv(t, cfg, ch); ev.Err != nil || ev.Name != key {
+		t.Errorf("got %s for a %d-byte key (err %v), want a create for the written key", ev.EventType, len(ev.Name), ev.Err)
+	}
+	if err := s.SetMany(ctx, kind, map[string]Value{key: {Name: "a", N: 2}}); err != nil {
+		t.Errorf("SetMany at the limits: %v", err)
+	}
+	if v, ok, err := s.Get(ctx, kind, key); err != nil || !ok || v.N != 2 {
+		t.Errorf("Get at the limits = %+v, %v, %v, want N=2", v, ok, err)
+	}
+
+	_, setKind := s.Set(ctx, kind+"x", "a", Value{Name: "a"})
+	_, setKey := s.Set(ctx, "k", key+"x", Value{Name: "a"})
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"Set kind", setKind},
+		{"Set key", setKey},
+		{"SetMany kind", s.SetMany(ctx, kind+"x", map[string]Value{"a": {Name: "a"}})},
+		{"SetMany kind without values", s.SetMany(ctx, kind+"x", nil)},
+		{"SetMany key", s.SetMany(ctx, "k", map[string]Value{"a": {Name: "a"}, key + "x": {Name: "b"}})},
+	} {
+		if !errors.Is(tc.err, store.ErrNameTooLong) {
+			t.Errorf("%s over the limit returned %v, want ErrNameTooLong", tc.name, tc.err)
+		}
+	}
+	if n, err := s.Count(ctx, "k"); err != nil || n != 0 {
+		t.Errorf("Count = %d, %v after rejected writes, want 0", n, err)
+	}
+}
+
+// longName returns n printable bytes that do not compress well. PostgreSQL
+// compresses long index entries, so a repeated character would hide its limit.
+func longName(n int) string {
+	r := rand.New(rand.NewPCG(1, uint64(n)))
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte('!' + r.IntN('~'-'!'+1))
+	}
+	return string(b)
 }
 
 // Watch rejects an empty kind, so a write or read of one would create or

@@ -140,6 +140,8 @@ const (
 	// as a validation error. code names it, so a client that knows the same
 	// error can return it.
 	FailureReason_FAILURE_REASON_APPLICATION FailureReason = 7
+	// NAME_TOO_LONG means a write named a kind or key over the store's limit.
+	FailureReason_FAILURE_REASON_NAME_TOO_LONG FailureReason = 8
 )
 
 // Enum value maps for FailureReason.
@@ -153,6 +155,7 @@ var (
 		5: "FAILURE_REASON_DECODE",
 		6: "FAILURE_REASON_CONFLICT",
 		7: "FAILURE_REASON_APPLICATION",
+		8: "FAILURE_REASON_NAME_TOO_LONG",
 	}
 	FailureReason_value = map[string]int32{
 		"FAILURE_REASON_UNSPECIFIED":    0,
@@ -163,6 +166,7 @@ var (
 		"FAILURE_REASON_DECODE":         5,
 		"FAILURE_REASON_CONFLICT":       6,
 		"FAILURE_REASON_APPLICATION":    7,
+		"FAILURE_REASON_NAME_TOO_LONG":  8,
 	}
 )
 
@@ -1747,7 +1751,7 @@ const file_zestor_store_v1_store_proto_rawDesc = "" +
 	"\x16EVENT_TYPE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11EVENT_TYPE_CREATE\x10\x01\x12\x15\n" +
 	"\x11EVENT_TYPE_UPDATE\x10\x02\x12\x15\n" +
-	"\x11EVENT_TYPE_DELETE\x10\x03*\x89\x02\n" +
+	"\x11EVENT_TYPE_DELETE\x10\x03*\xab\x02\n" +
 	"\rFailureReason\x12\x1e\n" +
 	"\x1aFAILURE_REASON_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cFAILURE_REASON_KIND_REQUIRED\x10\x01\x12 \n" +
@@ -1756,7 +1760,8 @@ const file_zestor_store_v1_store_proto_rawDesc = "" +
 	"\x1dFAILURE_REASON_WATCH_OVERFLOW\x10\x04\x12\x19\n" +
 	"\x15FAILURE_REASON_DECODE\x10\x05\x12\x1b\n" +
 	"\x17FAILURE_REASON_CONFLICT\x10\x06\x12\x1e\n" +
-	"\x1aFAILURE_REASON_APPLICATION\x10\a2\x8b\x06\n" +
+	"\x1aFAILURE_REASON_APPLICATION\x10\a\x12 \n" +
+	"\x1cFAILURE_REASON_NAME_TOO_LONG\x10\b2\x8b\x06\n" +
 	"\fStoreService\x12E\n" +
 	"\x03Get\x12\x1b.zestor.store.v1.GetRequest\x1a\x1c.zestor.store.v1.GetResponse\"\x03\x90\x02\x01\x12H\n" +
 	"\x04List\x12\x1c.zestor.store.v1.ListRequest\x1a\x1d.zestor.store.v1.ListResponse\"\x03\x90\x02\x01\x12K\n" +

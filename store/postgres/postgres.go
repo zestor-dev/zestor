@@ -893,6 +893,9 @@ func (s *storePG[T]) Set(ctx context.Context, kind, key string, value T) (store.
 		return store.SetUnchanged, err
 	}
 	defer cancel()
+	if err := store.CheckName(kind, key); err != nil {
+		return store.SetUnchanged, err
+	}
 	if err := s.validate(kind, value); err != nil {
 		return store.SetUnchanged, err
 	}
@@ -1114,11 +1117,17 @@ func (s *storePG[T]) SetMany(ctx context.Context, kind string, values map[string
 		return err
 	}
 	defer cancel()
+	if err := store.CheckName(kind, ""); err != nil {
+		return err
+	}
 	if len(values) == 0 {
 		return nil
 	}
 	keys := slices.Sorted(maps.Keys(values))
 	for _, k := range keys {
+		if err := store.CheckName(kind, k); err != nil {
+			return err
+		}
 		if err := s.validate(kind, values[k]); err != nil {
 			return err
 		}

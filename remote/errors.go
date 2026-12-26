@@ -28,6 +28,8 @@ func failureFor(err error, known []error) *storev1.Failure {
 	switch {
 	case errors.Is(err, store.ErrKindRequired):
 		f.Reason = storev1.FailureReason_FAILURE_REASON_KIND_REQUIRED
+	case errors.Is(err, store.ErrNameTooLong):
+		f.Reason = storev1.FailureReason_FAILURE_REASON_NAME_TOO_LONG
 	case errors.Is(err, store.ErrKeyNotFound):
 		f.Reason = storev1.FailureReason_FAILURE_REASON_KEY_NOT_FOUND
 	case errors.Is(err, store.ErrClosed):
@@ -52,7 +54,8 @@ func failureFor(err error, known []error) *storev1.Failure {
 
 func codeFor(r storev1.FailureReason) connect.Code {
 	switch r {
-	case storev1.FailureReason_FAILURE_REASON_KIND_REQUIRED:
+	case storev1.FailureReason_FAILURE_REASON_KIND_REQUIRED,
+		storev1.FailureReason_FAILURE_REASON_NAME_TOO_LONG:
 		return connect.CodeInvalidArgument
 	case storev1.FailureReason_FAILURE_REASON_KEY_NOT_FOUND:
 		return connect.CodeNotFound
@@ -105,6 +108,8 @@ func fromFailure(f *storev1.Failure, known map[string]error) error {
 	switch f.GetReason() {
 	case storev1.FailureReason_FAILURE_REASON_KIND_REQUIRED:
 		target = store.ErrKindRequired
+	case storev1.FailureReason_FAILURE_REASON_NAME_TOO_LONG:
+		target = store.ErrNameTooLong
 	case storev1.FailureReason_FAILURE_REASON_KEY_NOT_FOUND:
 		target = store.ErrKeyNotFound
 	case storev1.FailureReason_FAILURE_REASON_CLOSED:

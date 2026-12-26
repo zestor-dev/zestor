@@ -1181,7 +1181,7 @@ func TestNotifySurvivesArbitraryNames(t *testing.T) {
 	}{
 		{"PipeInKey", "k", "a|b|c|d|e"},
 		{"PipeInKind", "a|b", "k"},
-		{"LongKey", "k", strings.Repeat("x", 8000)},
+		{"LongKey", "k", strings.Repeat("x", store.MaxKeyLen)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1211,6 +1211,38 @@ func TestNotifySurvivesArbitraryNames(t *testing.T) {
 				t.Fatal("the write's event was never delivered")
 			}
 		})
+	}
+}
+
+// A key over the limit can already be stored, by a version without the limit.
+// It must stay readable, updatable with SetFn, and removable.
+func TestStoredLongKeyStaysUsable(t *testing.T) {
+	ctx := context.Background()
+	ns := nextNamespace()
+	s := newStore[int](t, ns)
+	defer s.Close()
+	conn, err := pgx.Connect(ctx, getPostgresConn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	key := strings.Repeat("x", store.MaxKeyLen+1)
+	if _, err := conn.Exec(ctx,
+		`INSERT INTO zestor_kv(ns_id,kind,key,value) VALUES($1,'k',$2,$3)`, ns, key, []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Set(ctx, "k", key, 2); !errors.Is(err, store.ErrNameTooLong) {
+		t.Errorf("Set = %v, want ErrNameTooLong", err)
+	}
+	if v, ok, err := s.Get(ctx, "k", key); err != nil || !ok || v != 1 {
+		t.Errorf("Get = %d, %v, %v, want 1", v, ok, err)
+	}
+	if changed, err := s.SetFn(ctx, "k", key, func(v int) (int, error) { return v + 1, nil }); err != nil || !changed {
+		t.Errorf("SetFn = %v, %v, want a change", changed, err)
+	}
+	if existed, prev, err := s.Delete(ctx, "k", key); err != nil || !existed || prev != 2 {
+		t.Errorf("Delete = %v, %d, %v, want the stored 2", existed, prev, err)
 	}
 }
 
