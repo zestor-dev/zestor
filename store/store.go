@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 )
@@ -11,6 +12,10 @@ var (
 	ErrClosed       = errors.New("store closed")
 	ErrKeyNotFound  = errors.New("key not found")
 	ErrKindRequired = errors.New("kind required")
+
+	// ErrNameTooLong means a write named a kind longer than MaxKindLen or a
+	// key longer than MaxKeyLen. Nothing was written.
+	ErrNameTooLong = errors.New("name too long")
 
 	// ErrWatchOverflow terminates a watch whose consumer fell too far behind.
 	// It is delivered as the Err field of a final EventTypeError event, after
@@ -27,6 +32,32 @@ var (
 	// ErrPageLimit means a page was requested with a limit below 1.
 	ErrPageLimit = errors.New("page limit must be positive")
 )
+
+// Limits on names, in bytes. Every backend applies them, so a name accepted by
+// one is accepted by all. PostgreSQL sets the bound: an index entry, which
+// holds the kind and the key together, cannot exceed about 2700 bytes.
+const (
+	MaxKindLen = 1024
+	MaxKeyLen  = 1024
+)
+
+// CheckName returns an error matching ErrNameTooLong if kind or key is over its
+// limit. Backends call it from Set and SetMany. Reads, SetFn, and Delete do
+// not, so an entry stored before the limits existed stays usable and removable.
+func CheckName(kind, key string) error {
+	if len(kind) > MaxKindLen {
+		return nameTooLong("kind", kind, MaxKindLen)
+	}
+	if len(key) > MaxKeyLen {
+		return nameTooLong("key", key, MaxKeyLen)
+	}
+	return nil
+}
+
+func nameTooLong(what, name string, limit int) error {
+	// Enough of the name to find it in a batch, without repeating all of it.
+	return fmt.Errorf("%w: %s %.32q... is %d bytes, max %d", ErrNameTooLong, what, name, len(name), limit)
+}
 
 // Reader provides read-only access to the store.
 type Reader[T any] interface {
@@ -74,6 +105,8 @@ func (r SetResult) String() string {
 
 // Writer provides write access to the store.
 type Writer[T any] interface {
+	// Set stores value at kind/key. A kind or key over MaxKindLen or MaxKeyLen
+	// is rejected with ErrNameTooLong, even if it is already stored.
 	Set(ctx context.Context, kind, key string, value T) (SetResult, error)
 	// SetFn atomically applies fn to the value stored at kind/key. It reports
 	// whether the stored value actually changed: false means either fn returned
@@ -97,6 +130,8 @@ type Writer[T any] interface {
 	// re-import of unchanged data emits nothing.
 	//
 	// Events are emitted in key order, so the stream is deterministic.
+	//
+	// The names are checked as in Set. One that is too long rejects the batch.
 	SetMany(ctx context.Context, kind string, values map[string]T) error
 	Delete(ctx context.Context, kind, key string) (existed bool, prev T, err error)
 }

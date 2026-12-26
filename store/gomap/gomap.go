@@ -221,6 +221,9 @@ func (s *memStore[T]) Set(ctx context.Context, kind, key string, value T) (store
 	if err := requireKind(kind); err != nil {
 		return store.SetUnchanged, err
 	}
+	if err := store.CheckName(kind, key); err != nil {
+		return store.SetUnchanged, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -260,6 +263,14 @@ func (s *memStore[T]) SetMany(ctx context.Context, kind string, values map[strin
 	}
 	if err := requireKind(kind); err != nil {
 		return err
+	}
+	if err := store.CheckName(kind, ""); err != nil {
+		return err
+	}
+	for k := range values {
+		if err := store.CheckName(kind, k); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
