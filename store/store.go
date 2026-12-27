@@ -379,7 +379,8 @@ func WithBufferSize[T any](size int) WatchOption[T] {
 // WithEventTypes leaves updates out, and a key created and deleted while the
 // consumer was behind arrives as only a delete.
 //
-// The remote client does not support it yet: its watches still overflow.
+// A remote watch needs a server that supports it too. An older server ignores
+// the option, and its watch can still overflow if the connection is slow.
 func WithCoalescing[T any]() WatchOption[T] {
 	return func(w *WatchCfg[T]) {
 		w.Coalesce = true

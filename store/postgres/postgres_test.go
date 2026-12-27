@@ -91,7 +91,7 @@ func newStore[T any](tb testing.TB, ns int64) store.Store[T] {
 }
 
 func TestConformance(t *testing.T) {
-	storetest.Run(t, storetest.Config{
+	cfg := storetest.Config{
 		New: func(t *testing.T) store.Store[storetest.Value] {
 			return newStore[storetest.Value](t, nextNamespace())
 		},
@@ -117,7 +117,9 @@ func TestConformance(t *testing.T) {
 		// so the delays are far more generous than for the in-process backends.
 		EventDelay:  15 * time.Second,
 		SettleDelay: 2 * time.Second,
-	})
+	}
+	storetest.Run(t, cfg)
+	t.Run("Coalescing", func(t *testing.T) { storetest.RunCoalescing(t, cfg) })
 }
 
 // --- postgres-specific behaviour ---------------------------------------------

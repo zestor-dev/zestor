@@ -52,12 +52,14 @@ func TestSQLite(t *testing.T) {
 		}
 		return serve(t, s)
 	}
-	storetest.Run(t, storetest.Config{
+	cfg := storetest.Config{
 		New:            func(t *testing.T) store.Store[value] { return open(t, store.StoreOptions[value]{}) },
 		NewWithOptions: open,
 		EventDelay:     2 * time.Second,
 		SettleDelay:    250 * time.Millisecond,
-	})
+	}
+	storetest.Run(t, cfg)
+	t.Run("Coalescing", func(t *testing.T) { storetest.RunCoalescing(t, cfg) })
 }
 
 var nsCounter atomic.Int64
@@ -91,7 +93,7 @@ func TestPostgres(t *testing.T) {
 		return serve(t, s)
 	}
 	nextNS := func() int64 { return time.Now().UnixNano() + nsCounter.Add(1) }
-	storetest.Run(t, storetest.Config{
+	cfg := storetest.Config{
 		New: func(t *testing.T) store.Store[value] {
 			return open(t, nextNS(), store.StoreOptions[value]{})
 		},
@@ -106,5 +108,7 @@ func TestPostgres(t *testing.T) {
 		},
 		EventDelay:  15 * time.Second,
 		SettleDelay: 2 * time.Second,
-	})
+	}
+	storetest.Run(t, cfg)
+	t.Run("Coalescing", func(t *testing.T) { storetest.RunCoalescing(t, cfg) })
 }

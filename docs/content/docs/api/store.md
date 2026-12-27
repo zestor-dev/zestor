@@ -280,7 +280,7 @@ func WithBufferSize[T any](size int) WatchOption[T]
 
 ### WithCoalescing
 
-Merge waiting events per key once more than `BufferSize` of them wait, instead of ending the watch with `ErrWatchOverflow`. The consumer still reaches the state the store holds, but may not see intermediate values. See [Coalescing](../../concepts/watching/#coalescing). Not supported by the remote client yet.
+Merge waiting events per key once more than `BufferSize` of them wait, instead of ending the watch with `ErrWatchOverflow`. The consumer still reaches the state the store holds, but may not see intermediate values. See [Coalescing](../../concepts/watching/#coalescing). Remote watches need a server that supports it too.
 
 ```go
 func WithCoalescing[T any]() WatchOption[T]

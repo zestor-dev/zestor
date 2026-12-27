@@ -1315,7 +1315,10 @@ type WatchRequest struct {
 	EventTypes []EventType `protobuf:"varint,3,rep,packed,name=event_types,json=eventTypes,proto3,enum=zestor.store.v1.EventType" json:"event_types,omitempty"`
 	// buffer_size is how many live events may be accepted and not yet sent
 	// before the watch overflows. Zero means the store's default.
-	BufferSize    int32 `protobuf:"varint,4,opt,name=buffer_size,json=bufferSize,proto3" json:"buffer_size,omitempty"`
+	BufferSize int32 `protobuf:"varint,4,opt,name=buffer_size,json=bufferSize,proto3" json:"buffer_size,omitempty"`
+	// coalesce merges waiting events per key instead of overflowing. A server
+	// that does not know this field ignores it, and its watch can still overflow.
+	Coalesce      bool `protobuf:"varint,5,opt,name=coalesce,proto3" json:"coalesce,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1376,6 +1379,13 @@ func (x *WatchRequest) GetBufferSize() int32 {
 		return x.BufferSize
 	}
 	return 0
+}
+
+func (x *WatchRequest) GetCoalesce() bool {
+	if x != nil {
+		return x.Coalesce
+	}
+	return false
 }
 
 type Event struct {
@@ -1716,14 +1726,15 @@ const file_zestor_store_v1_store_proto_rawDesc = "" +
 	"\x03key\x18\x02 \x01(\tR\x03key\"F\n" +
 	"\x0eDeleteResponse\x12\x18\n" +
 	"\aexisted\x18\x01 \x01(\bR\aexisted\x12\x1a\n" +
-	"\bprevious\x18\x02 \x01(\fR\bprevious\"\xa7\x01\n" +
+	"\bprevious\x18\x02 \x01(\fR\bprevious\"\xc3\x01\n" +
 	"\fWatchRequest\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12%\n" +
 	"\x0einitial_replay\x18\x02 \x01(\bR\rinitialReplay\x12;\n" +
 	"\vevent_types\x18\x03 \x03(\x0e2\x1a.zestor.store.v1.EventTypeR\n" +
 	"eventTypes\x12\x1f\n" +
 	"\vbuffer_size\x18\x04 \x01(\x05R\n" +
-	"bufferSize\"w\n" +
+	"bufferSize\x12\x1a\n" +
+	"\bcoalesce\x18\x05 \x01(\bR\bcoalesce\"w\n" +
 	"\x05Event\x12.\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1a.zestor.store.v1.EventTypeR\x04type\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x14\n" +

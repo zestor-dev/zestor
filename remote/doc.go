@@ -38,6 +38,8 @@
 //   - Watch applies BufferSize on the client, to live events only, as a local
 //     store does. A watch whose connection breaks ends with a terminal event
 //     carrying ErrDisconnected.
+//   - WithCoalescing needs a server that supports it too. An older server
+//     ignores it, and its watch can still overflow.
 //   - Event.Object is decoded from the network, never the writer's value.
 //   - Close closes the client and its watches. The server's store stays open.
 package remote
