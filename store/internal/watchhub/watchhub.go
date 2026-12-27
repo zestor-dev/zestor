@@ -27,6 +27,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/zestor-dev/zestor/internal/coalesce"
 	"github.com/zestor-dev/zestor/store"
 )
 
@@ -103,6 +104,7 @@ func (h *Hub[T]) Subscribe(ctx context.Context, kind string, cfg *store.WatchCfg
 		kind:       kind,
 		eventTypes: cfg.EventTypes,
 		capacity:   capacity,
+		coalesce:   cfg.Coalesce,
 		ch:         make(chan *store.Event[T], 1),
 		notify:     make(chan struct{}, 1),
 		stop:       make(chan struct{}),
@@ -213,6 +215,7 @@ type sub[T any] struct {
 	kind       string
 	eventTypes map[store.EventType]struct{}
 	capacity   int
+	coalesce   bool
 
 	// ch is written to and closed only by run.
 	ch     chan *store.Event[T]
@@ -232,8 +235,11 @@ type sub[T any] struct {
 	// sent. The delivery goroutine admits and releases that count, so a
 	// consumer that has already received an event cannot be charged for it.
 	// The initial replay is neither incoming nor pending.
-	incoming   []*store.Event[T]
-	pending    []*store.Event[T]
+	incoming []*store.Event[T]
+	pending  []*store.Event[T]
+	// merged replaces pending from the moment a coalescing watch goes over
+	// capacity until the consumer has taken everything in it.
+	merged     *coalesce.Queue[T]
 	inflight   int
 	overflowed bool
 	// failed ends the watch after the events already queued. failErr is the
@@ -276,8 +282,9 @@ func (s *sub[T]) enqueue(ev *store.Event[T]) {
 	}
 }
 
-// admit moves incoming events into pending, or trips overflow when the
-// consumer is already at capacity. Only run calls it.
+// admit moves incoming events into pending. When the consumer is already at
+// capacity it trips overflow, or starts merging if the watch coalesces. Only
+// run calls it.
 func (s *sub[T]) admit() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -286,8 +293,21 @@ func (s *sub[T]) admit() {
 		return
 	}
 	for _, ev := range s.incoming {
+		if s.merged != nil {
+			s.merged.Add(ev)
+			continue
+		}
 		// A failed watch still delivers events published before Fail.
 		if !s.failed && s.inflight+len(s.pending) >= s.capacity {
+			if s.coalesce {
+				s.merged = coalesce.New[T](s.wants)
+				for _, p := range s.pending {
+					s.merged.Add(p)
+				}
+				s.pending = nil
+				s.merged.Add(ev)
+				continue
+			}
 			// Keep events already admitted: they were accepted. Drop the
 			// rest, including this one, and deliver the terminal event
 			// after the accepted backlog.
@@ -298,6 +318,24 @@ func (s *sub[T]) admit() {
 		s.pending = append(s.pending, ev)
 	}
 	s.incoming = nil
+}
+
+// next takes the oldest admitted event, or returns nil. s.mu must be held.
+func (s *sub[T]) next() *store.Event[T] {
+	if s.merged != nil {
+		ev := s.merged.Next()
+		if s.merged.Len() == 0 {
+			s.merged = nil
+		}
+		return ev
+	}
+	if len(s.pending) == 0 {
+		return nil
+	}
+	ev := s.pending[0]
+	s.pending[0] = nil
+	s.pending = s.pending[1:]
+	return ev
 }
 
 // run owns s.ch for its entire lifetime and is the only goroutine that writes to
@@ -318,11 +356,10 @@ func (s *sub[T]) run(ctx context.Context) {
 		s.admit()
 
 		s.mu.Lock()
-		if sending == nil && len(s.pending) > 0 {
-			sending = s.pending[0]
-			s.pending[0] = nil
-			s.pending = s.pending[1:]
-			s.inflight = 1
+		if sending == nil {
+			if sending = s.next(); sending != nil {
+				s.inflight = 1
+			}
 		}
 		overflowed := s.overflowed
 		failed := s.failed

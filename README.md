@@ -121,7 +121,8 @@ ch, _ = s.Watch(watchCtx, "users",
 - **No silent gaps** — `BufferSize` is how many live events may be accepted but not yet
   sent. One more ends the watch: a final event carrying `ErrWatchOverflow`, then the channel
   closes, rather than quietly missing events. The initial replay does not count. Event type
-  filters never suppress that signal.
+  filters never suppress that signal. With `WithCoalescing`, a slow consumer gets only the
+  latest event for each key instead.
 
 ## Validation
 
