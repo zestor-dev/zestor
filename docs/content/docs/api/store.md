@@ -234,6 +234,7 @@ type WatchCfg[T any] struct {
     Initial    bool                    // Replay existing data
     EventTypes map[EventType]struct{} // Filter event types
     BufferSize int                     // Live events outstanding before overflow; 0 uses the default
+    Coalesce   bool                    // Merge waiting events per key instead of overflowing
 }
 ```
 
@@ -275,6 +276,14 @@ How many live events may be outstanding before the watch overflows (default: 128
 
 ```go
 func WithBufferSize[T any](size int) WatchOption[T]
+```
+
+### WithCoalescing
+
+Merge waiting events per key once more than `BufferSize` of them wait, instead of ending the watch with `ErrWatchOverflow`. The consumer still reaches the state the store holds, but may not see intermediate values. See [Coalescing](../../concepts/watching/#coalescing). Not supported by the remote client yet.
+
+```go
+func WithCoalescing[T any]() WatchOption[T]
 ```
 
 ---

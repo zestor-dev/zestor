@@ -160,6 +160,7 @@ type Writer[T any] interface {
 //     replay do count: they are admitted as they arrive, and one past
 //     BufferSize ends the watch with ErrWatchOverflow after the snapshot has
 //     been delivered. Event type filters never suppress the terminal event.
+//     WithCoalescing replaces overflow with merging.
 //
 //  4. Exactly-once close — the channel is closed exactly once, when ctx is
 //     cancelled, when the watch overflows, or when the store is closed. The
@@ -331,6 +332,8 @@ type WatchCfg[T any] struct {
 	// 0 means DefaultWatchBufferSize. The initial replay does not count.
 	// Live events that arrive during replay do count.
 	BufferSize int
+	// merge waiting events per key instead of ending with ErrWatchOverflow
+	Coalesce bool
 }
 
 func WithInitialReplay[T any]() WatchOption[T] {
@@ -356,6 +359,30 @@ func WithEventTypes[T any](eventTypes ...EventType) WatchOption[T] {
 func WithBufferSize[T any](size int) WatchOption[T] {
 	return func(w *WatchCfg[T]) {
 		w.BufferSize = size
+	}
+}
+
+// WithCoalescing keeps a watch alive when its consumer falls behind. Once more
+// than BufferSize events wait, events for the same key are merged into one that
+// carries the latest value, until the consumer has caught up. The watch then
+// never ends with ErrWatchOverflow, and at most one event waits per key. That
+// includes keys already deleted, so a consumer that never reads costs memory
+// for every key changed since.
+//
+// Applying the events in the order received still gives the state the store
+// holds. What is lost is intermediate values and, while events are being
+// merged, the order between keys. Do not use it where every change matters,
+// such as an audit log.
+//
+// Handle create and update alike, and ignore a delete for an unknown key: a key
+// deleted and created again arrives as an update, or as a create if
+// WithEventTypes leaves updates out, and a key created and deleted while the
+// consumer was behind arrives as only a delete.
+//
+// The remote client does not support it yet: its watches still overflow.
+func WithCoalescing[T any]() WatchOption[T] {
+	return func(w *WatchCfg[T]) {
+		w.Coalesce = true
 	}
 }
 

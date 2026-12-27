@@ -121,6 +121,42 @@ ch, _ := s.Watch(watchCtx, "users",
 
 Default is 128. `BufferSize` is how many live events may be accepted but not yet sent before the watch overflows and is terminated with `ErrWatchOverflow`. The initial replay does not count — see [No silent gaps](#no-silent-gaps).
 
+### Coalescing
+
+Keep the watch alive when the consumer falls behind:
+
+```go
+ch, _ := s.Watch(watchCtx, "users",
+    store.WithInitialReplay[User](),
+    store.WithCoalescing[User](),
+)
+```
+
+While the consumer keeps up, nothing changes. Once more than `BufferSize`
+events wait, the watch merges events for the same key instead of ending with
+`ErrWatchOverflow`, until the consumer has caught up:
+
+| Waiting | New event | Delivered |
+|---------|-----------|-----------|
+| create | update | create, with the latest value |
+| update | update | update, with the latest value |
+| create or update | delete | delete |
+| delete | create | update, with the new value |
+
+A consumer that applies the events still ends up with the state the store
+holds, deletes included, and at most one event waits per key. Handle create and
+update alike, and ignore a delete for a key you do not have: a key created and
+deleted while you were behind arrives as only a delete. You may not see
+intermediate values. While events are merged, events of different keys can also
+arrive in another order than they were written.
+
+Use it to keep a cache or a set of running workers in step with the store. Do
+not use it where every change matters, such as an audit log.
+
+If `WithEventTypes` leaves updates out, a key that was deleted and created again
+arrives as a create. The remote client does not support coalescing yet: its
+watches still overflow.
+
 ### Combining Options
 
 Options can be combined:
@@ -240,6 +276,7 @@ it away could not learn that its view had become incomplete.
 
 To avoid overflowing in the first place:
 
+- use [`WithCoalescing`](#coalescing) if you only need the latest value of each key
 - raise `BufferSize` for bursty workloads
 - keep the handler fast, and offload heavy work to a worker pool
 

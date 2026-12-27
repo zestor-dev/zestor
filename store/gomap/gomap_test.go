@@ -16,7 +16,7 @@ import (
 )
 
 func TestConformance(t *testing.T) {
-	storetest.Run(t, storetest.Config{
+	cfg := storetest.Config{
 		New: func(t *testing.T) store.Store[storetest.Value] {
 			return gomap.NewMemStore[storetest.Value](store.StoreOptions[storetest.Value]{})
 		},
@@ -26,7 +26,9 @@ func TestConformance(t *testing.T) {
 		// In-memory: events are queued synchronously with the write.
 		EventDelay:  time.Second,
 		SettleDelay: 100 * time.Millisecond,
-	})
+	}
+	storetest.Run(t, cfg)
+	t.Run("Coalescing", func(t *testing.T) { storetest.RunCoalescing(t, cfg) })
 }
 
 // --- gomap-specific behaviour ------------------------------------------------
