@@ -269,6 +269,10 @@ type Updater[T any] interface {
 // CompareFn, and leaving returned values unmodified. An error from Set leaves
 // the key as it was; return it from fn to abandon the Update.
 //
+// Set can replace a stored value that no longer decodes, unless a CompareFn has
+// to see it. The other methods fail on such a value, and List keeps failing
+// until the replacement is committed.
+//
 // A Tx is not safe for concurrent use. After Update returns, every method
 // fails with ErrTxDone.
 type Tx[T any] interface {

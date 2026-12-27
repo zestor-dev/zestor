@@ -140,11 +140,12 @@ err := u.Update(ctx, func(tx store.Tx[User]) error {
 - If `fn` returns an error or panics, nothing is written and no event is sent. `Update` returns the error as is.
 - No other write runs between the reads in `fn` and the commit. Readers see all of the writes or none.
 - `tx` sees its own writes. Names, validation, and `CompareFn` work as they do for `Set`, and values must not be modified, as with `SetFn`.
+- On `sqlite` and `postgres`, `tx.Set` can replace a stored value that no longer decodes, as `Set` can, unless the store has a `CompareFn`. `tx.Get`, `tx.List`, and `tx.Delete` fail on such a value. `tx.List` keeps failing until the replacement is committed.
 - `fn` runs once, while other writers wait. Keep it short, and use only `tx` inside it: calling the store can deadlock.
 - Watchers get one event per key that changed overall, after the commit. A key that is created and then deleted, or set back to its old value, sends nothing.
 - `tx` is not safe for concurrent use, and fails with `ErrTxDone` after `Update` returns.
 
-For one key, prefer `Set` and `SetFn`. On `sqlite` and `postgres`, each key `fn` uses is read from the database on its own. Before touching many keys of one kind, call `tx.List` for it: the later reads and writes then need no query until the commit.
+For one key, prefer `Set` and `SetFn`. On `sqlite` and `postgres`, each key `fn` uses is read from the database on its own. Calling `tx.List` first replaces those reads with one, but it reads and decodes the whole kind, so it helps only when `fn` uses a large share of the keys. In a benchmark on a kind of 10,000 keys with a local database, listing first made an `Update` of 100 keys slower on both. At 1,000 keys it was faster on `postgres` and still slower on `sqlite`. A slower network to the database favours `tx.List`.
 
 ---
 

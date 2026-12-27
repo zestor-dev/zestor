@@ -14,7 +14,10 @@ import (
 
 var _ store.Tx[int] = (*Tx[int])(nil)
 
-var errBackend = errors.New("backend failed")
+var (
+	errBackend = errors.New("backend failed")
+	errDecode  = errors.New("cannot decode")
+)
 
 // fake is a store of ints. Raw is the decimal form, so tests can check that a
 // value and its encoding stay together.
@@ -22,6 +25,7 @@ type fake struct {
 	data  map[id]int
 	same  func(prev, next int) bool // nil means equal
 	fail  string                    // the method that returns errBackend
+	bad   map[id]bool               // keys whose value cannot be decoded
 	calls []string
 }
 
@@ -38,7 +42,10 @@ func (f *fake) call(method, args string) error {
 func (f *fake) Get(kind, key string) (Entry[int], bool, error) {
 	if err := f.call("Get", kind+"/"+key); err != nil {
 		// A careless backend: what comes with an error must not be used.
-		return entry(-1), true, err
+		return entry(-1), false, err
+	}
+	if f.bad[id{kind, key}] {
+		return Entry[int]{Value: -1, Raw: []byte("garbage")}, true, errDecode
 	}
 	v, ok := f.data[id{kind, key}]
 	if !ok {
@@ -391,6 +398,62 @@ func TestChangesReportsCompareError(t *testing.T) {
 	if cs, err := tx.Changes(); cs != nil || !errors.Is(err, errBackend) {
 		t.Errorf("Changes = %v, %v, want %v", cs, err, errBackend)
 	}
+}
+
+// Like Store.Set, tx.Set replaces a value that cannot be decoded. Everything
+// that needs the old value fails.
+func TestUndecodableValue(t *testing.T) {
+	newBad := func() (*Tx[int], *fake) {
+		tx, f := newTx(nil)
+		f.bad = map[id]bool{a("k"): true}
+		return tx, f
+	}
+	wantUnreadable := func(t *testing.T, tx *Tx[int]) {
+		t.Helper()
+		if v, ok, err := tx.Get("a", "k"); v != 0 || ok || !errors.Is(err, errDecode) {
+			t.Errorf("Get = %d, %v, %v, want %v", v, ok, err, errDecode)
+		}
+		if existed, prev, err := tx.Delete("a", "k"); existed || prev != 0 || !errors.Is(err, errDecode) {
+			t.Errorf("Delete = %v, %d, %v, want %v", existed, prev, err, errDecode)
+		}
+	}
+	t.Run("replaced", func(t *testing.T) {
+		tx, _ := newBad()
+		wantSet(t, tx, a("k"), 1, store.SetUpdated)
+		wantGet(t, tx, a("k"), 1, true)
+		wantChanges(t, tx, "update a/k 1")
+		wantSet(t, tx, a("k"), 2, store.SetUpdated)
+		wantChanges(t, tx, "update a/k 2")
+	})
+	t.Run("replaced after a failed read", func(t *testing.T) {
+		tx, _ := newBad()
+		wantUnreadable(t, tx)
+		wantUnreadable(t, tx)
+		wantChanges(t, tx)
+		wantSet(t, tx, a("k"), 1, store.SetUpdated)
+		wantGet(t, tx, a("k"), 1, true)
+		wantChanges(t, tx, "update a/k 1")
+	})
+	t.Run("still unreadable after a failed Set", func(t *testing.T) {
+		tx, f := newBad()
+		f.fail = "Same" // as with a CompareFn, which has to decode the old value
+		if res, err := tx.Set("a", "k", 1); res != store.SetUnchanged || !errors.Is(err, errBackend) {
+			t.Errorf("Set = %v, %v, want %v", res, err, errBackend)
+		}
+		wantUnreadable(t, tx)
+		wantChanges(t, tx)
+	})
+	t.Run("replaced and deleted", func(t *testing.T) {
+		tx, _ := newBad()
+		wantSet(t, tx, a("k"), 1, store.SetUpdated)
+		wantDelete(t, tx, a("k"), 1, true)
+		wantGet(t, tx, a("k"), 0, false)
+		if cs, err := tx.Changes(); cs != nil || !errors.Is(err, errDecode) {
+			t.Errorf("Changes = %v, %v, want %v", cs, err, errDecode)
+		}
+		wantSet(t, tx, a("k"), 2, store.SetCreated)
+		wantChanges(t, tx, "update a/k 2")
+	})
 }
 
 // model is a transaction written the obvious way: it copies the whole store.

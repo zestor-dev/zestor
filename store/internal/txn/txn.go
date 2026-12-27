@@ -16,6 +16,9 @@ type Entry[T any] struct {
 // Backend is what a store provides to a transaction. All calls happen while
 // the store excludes other writers.
 type Backend[T any] interface {
+	// Get returns false with an error if the read failed. If the key is stored
+	// but its value cannot be decoded, it returns true, the entry with only Raw
+	// to be trusted, and the decode error.
 	Get(kind, key string) (Entry[T], bool, error)
 	List(kind string) (map[string]Entry[T], error)
 	// Prepare validates v and encodes it if the backend stores bytes.
@@ -34,6 +37,15 @@ type slot[T any] struct {
 	orig, cur       Entry[T]
 	existed, exists bool
 	writes          int
+	origErr         error // why orig cannot be decoded
+}
+
+// err is why cur has no usable value. After a write it always has one.
+func (s *slot[T]) err() error {
+	if s.writes == 0 {
+		return s.origErr
+	}
+	return nil
 }
 
 type id struct{ kind, key string }
@@ -82,9 +94,10 @@ func (t *Tx[T]) slot(kind, key string) (*slot[T], error) {
 	e, ok := base[key]
 	if !listed {
 		var err error
-		if e, ok, err = t.b.Get(kind, key); err != nil {
+		if e, ok, err = t.b.Get(kind, key); err != nil && !ok {
 			return nil, err
 		}
+		s.origErr = err
 	}
 	s.orig, s.cur, s.existed, s.exists = e, e, ok, ok
 	t.put(kind, key, s)
@@ -104,7 +117,10 @@ func (t *Tx[T]) Get(kind, key string) (T, bool, error) {
 		return zero, false, err
 	}
 	s, err := t.slot(kind, key)
-	if err != nil || !s.exists {
+	if err != nil {
+		return zero, false, err
+	}
+	if err := s.err(); err != nil || !s.exists {
 		return zero, false, err
 	}
 	return s.cur.Value, true, nil
@@ -179,7 +195,10 @@ func (t *Tx[T]) Delete(kind, key string) (bool, T, error) {
 		return false, zero, err
 	}
 	s, err := t.slot(kind, key)
-	if err != nil || !s.exists {
+	if err != nil {
+		return false, zero, err
+	}
+	if err := s.err(); err != nil || !s.exists {
 		return false, zero, err
 	}
 	prev := s.cur.Value
@@ -211,6 +230,10 @@ func (t *Tx[T]) Changes() ([]Change[T], error) {
 		case s.exists:
 			c.Type = store.EventTypeCreate
 		case s.existed:
+			// The event needs the old value, so this fails as Delete alone does.
+			if s.origErr != nil {
+				return nil, s.origErr
+			}
 			c.Type, c.Entry = store.EventTypeDelete, s.orig
 		default:
 			continue
