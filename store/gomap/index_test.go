@@ -23,7 +23,7 @@ func indexedStore(t *testing.T) store.Store[storetest.Value] {
 }
 
 func TestIndexedConformance(t *testing.T) {
-	storetest.Run(t, storetest.Config{
+	cfg := storetest.Config{
 		New: func(t *testing.T) store.Store[storetest.Value] {
 			return gomap.NewIndexedMemStore[storetest.Value](store.StoreOptions[storetest.Value]{})
 		},
@@ -32,7 +32,9 @@ func TestIndexedConformance(t *testing.T) {
 		},
 		EventDelay:  time.Second,
 		SettleDelay: 100 * time.Millisecond,
-	})
+	}
+	storetest.Run(t, cfg)
+	t.Run("Coalescing", func(t *testing.T) { storetest.RunCoalescing(t, cfg) })
 }
 
 func TestIndexedPagesMatchScanPages(t *testing.T) {

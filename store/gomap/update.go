@@ -57,10 +57,10 @@ func (s *memStore[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) error)
 	if err := fn(tx); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	changes, err := tx.Changes()
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		return err
 	}
