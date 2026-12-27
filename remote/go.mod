@@ -4,8 +4,8 @@ go 1.26.0
 
 require (
 	connectrpc.com/connect v1.21.1
-	github.com/zestor-dev/zestor v0.1.0
-	github.com/zestor-dev/zestor/codec v0.1.0
+	github.com/zestor-dev/zestor v0.1.1
+	github.com/zestor-dev/zestor/codec v0.1.1
 	google.golang.org/protobuf v1.36.12
 )
 
