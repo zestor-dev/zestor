@@ -52,17 +52,21 @@ func conformanceConfig(options func(t *testing.T) sqlite.Options) storetest.Conf
 }
 
 func TestConformance(t *testing.T) {
-	storetest.Run(t, conformanceConfig(func(t *testing.T) sqlite.Options {
+	cfg := conformanceConfig(func(t *testing.T) sqlite.Options {
 		return sqlite.Options{DSN: dsn(t), Codec: &codec.JSON{}, BusyTimeout: 5 * time.Second}
-	}))
+	})
+	storetest.Run(t, cfg)
+	t.Run("Coalescing", func(t *testing.T) { storetest.RunCoalescing(t, cfg) })
 }
 
 // An in-memory database is private to the connection that opened it, so the
 // whole contract has to hold with the pool pinned to one connection.
 func TestConformanceInMemory(t *testing.T) {
-	storetest.Run(t, conformanceConfig(func(*testing.T) sqlite.Options {
+	cfg := conformanceConfig(func(*testing.T) sqlite.Options {
 		return sqlite.Options{DSN: ":memory:", Codec: &codec.JSON{}}
-	}))
+	})
+	storetest.Run(t, cfg)
+	t.Run("Coalescing", func(t *testing.T) { storetest.RunCoalescing(t, cfg) })
 }
 
 func TestInMemoryConcurrentReaders(t *testing.T) {

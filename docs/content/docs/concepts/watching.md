@@ -154,8 +154,11 @@ Use it to keep a cache or a set of running workers in step with the store. Do
 not use it where every change matters, such as an audit log.
 
 If `WithEventTypes` leaves updates out, a key that was deleted and created again
-arrives as a create. The remote client does not support coalescing yet: its
-watches still overflow.
+arrives as a create.
+
+The [remote client](../../implementations/remote/) supports coalescing if the
+server does too. An older server ignores the option, so the watch can still end
+with `ErrWatchOverflow` when the connection is slow.
 
 ### Combining Options
 

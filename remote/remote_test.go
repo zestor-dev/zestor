@@ -65,7 +65,7 @@ func TestConformance(t *testing.T) {
 				t.Cleanup(func() { _ = s.Close() })
 				return client()
 			}
-			storetest.Run(t, storetest.Config{
+			cfg := storetest.Config{
 				New: func(t *testing.T) store.Store[storetest.Value] {
 					return open(t, store.StoreOptions[storetest.Value]{})
 				},
@@ -79,7 +79,9 @@ func TestConformance(t *testing.T) {
 				},
 				EventDelay:  2 * time.Second,
 				SettleDelay: 200 * time.Millisecond,
-			})
+			}
+			storetest.Run(t, cfg)
+			t.Run("Coalescing", func(t *testing.T) { storetest.RunCoalescing(t, cfg) })
 		})
 	}
 }

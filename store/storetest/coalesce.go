@@ -14,8 +14,8 @@ import (
 	"github.com/zestor-dev/zestor/store"
 )
 
-// RunCoalescing exercises store.WithCoalescing. It is separate from Run because
-// the remote client does not support the option yet.
+// RunCoalescing exercises store.WithCoalescing. It is separate from Run so that
+// a store that does not support the option can still use Run.
 func RunCoalescing(t *testing.T, cfg Config) {
 	t.Helper()
 	t.Run("KeepsEveryEventWithinBuffer", func(t *testing.T) { testCoalescingKeepsEveryEventWithinBuffer(t, cfg) })
@@ -169,9 +169,12 @@ func testCoalescingConverges(t *testing.T, cfg Config) {
 				if ev == nil || ev.EventType == store.EventTypeError {
 					t.Fatalf("watch ended: %+v", ev)
 				}
-				_, has := view[ev.Name]
-				if !replay && (has && ev.EventType == store.EventTypeCreate || !has && ev.EventType == store.EventTypeUpdate) {
-					t.Fatalf("%s for %s, but the consumer has it: %v", ev.EventType, ev.Name, has)
+				// An update for an unknown key is allowed. A remote watch merges
+				// on both sides: the server can send only the delete of a key
+				// the consumer never saw, and the client then takes the create
+				// after it for an update.
+				if _, has := view[ev.Name]; !replay && has && ev.EventType == store.EventTypeCreate {
+					t.Fatalf("create for %s, which the consumer already has", ev.Name)
 				}
 				if ev.EventType == store.EventTypeDelete {
 					delete(view, ev.Name)

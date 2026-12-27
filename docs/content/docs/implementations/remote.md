@@ -99,6 +99,9 @@ protocol (binary and JSON) and over gRPC.
   and the connection would otherwise hide how far behind the consumer is. A
   watch whose connection breaks ends with a final event carrying
   `remote.ErrDisconnected`; as with any terminal error, re-list and re-watch.
+  With `WithCoalescing`, the server merges events when the connection is slow and
+  the client when the consumer is. Upgrade the server first: an older one ignores
+  the option.
 - **`Event.Object`** is decoded from the network, never the writer's value.
 - **`Close`** ends the client and its watches. The server's store stays open.
 

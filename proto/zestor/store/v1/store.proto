@@ -215,6 +215,9 @@ message WatchRequest {
   // buffer_size is how many live events may be accepted and not yet sent
   // before the watch overflows. Zero means the store's default.
   int32 buffer_size = 4;
+  // coalesce merges waiting events per key instead of overflowing. A server
+  // that does not know this field ignores it, and its watch can still overflow.
+  bool coalesce = 5;
 }
 
 message Event {

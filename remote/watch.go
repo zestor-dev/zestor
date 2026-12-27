@@ -7,6 +7,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"github.com/zestor-dev/zestor/internal/coalesce"
 	storev1 "github.com/zestor-dev/zestor/remote/gen/zestor/store/v1"
 	"github.com/zestor-dev/zestor/store"
 )
@@ -17,6 +18,9 @@ import (
 // The server and its connection buffer events the consumer has not read yet,
 // so the client reads the stream as fast as it arrives and applies BufferSize
 // itself. Replayed events do not count, as with a local store.
+//
+// With Coalesce both sides merge: the server when the connection is slow, the
+// client when the consumer is.
 func (c *Client[T]) Watch(ctx context.Context, kind string, opts ...store.WatchOption[T]) (<-chan *store.Event[T], error) {
 	if err := c.guard(ctx); err != nil {
 		return nil, err
@@ -29,7 +33,7 @@ func (c *Client[T]) Watch(ctx context.Context, kind string, opts ...store.WatchO
 			o(cfg)
 		}
 	}
-	req := &storev1.WatchRequest{Kind: kind, InitialReplay: cfg.Initial}
+	req := &storev1.WatchRequest{Kind: kind, InitialReplay: cfg.Initial, Coalesce: cfg.Coalesce}
 	if cfg.BufferSize > 0 {
 		req.BufferSize = int32(min(cfg.BufferSize, 1<<31-1))
 	}
@@ -82,6 +86,14 @@ func (c *Client[T]) Watch(ctx context.Context, kind string, opts ...store.WatchO
 		stop:     make(chan struct{}),
 	}
 
+	if cfg.Coalesce {
+		w.coalesce = true
+		w.wants = func(et store.EventType) bool {
+			_, ok := cfg.EventTypes[et]
+			return ok || cfg.EventTypes == nil
+		}
+	}
+
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -117,6 +129,10 @@ type watch[T any] struct {
 	stream *connect.ServerStreamForClient[storev1.WatchResponse]
 
 	capacity int
+	coalesce bool
+	// wants reports whether the consumer asked for a type of event. It is set
+	// only when coalesce is.
+	wants func(store.EventType) bool
 	// out is written to and closed only by deliver.
 	out      chan *store.Event[T]
 	notify   chan struct{}
@@ -134,6 +150,10 @@ type watch[T any] struct {
 	sending *queued[T]
 	live    int
 	replay  int
+	// merged holds the live events from the moment a coalescing watch goes over
+	// capacity until the consumer has taken all of them. queue then holds only
+	// replayed events, which go first.
+	merged *coalesce.Queue[T]
 	// ended is set once no more events will be queued. end is the terminal
 	// event to deliver after the queue, or nil when the consumer cancelled.
 	ended bool
@@ -147,15 +167,19 @@ func (w *watch[T]) wake() {
 	}
 }
 
-// push queues ev for delivery. Overflow is decided by deliver, after it has
-// released the count for events already sent. It reports whether receiving
-// should continue.
+// push queues ev for delivery. deliver decides when to overflow or to start
+// merging, after it has released the count for events already sent. push
+// reports whether receiving should continue.
 func (w *watch[T]) push(ev *store.Event[T]) bool {
 	w.mu.Lock()
 	defer w.wake()
 	defer w.mu.Unlock()
 	if w.ended {
 		return false
+	}
+	if w.merged != nil && !ev.Replay {
+		w.merge(ev)
+		return true
 	}
 	if ev.Replay {
 		w.replay++
@@ -171,6 +195,54 @@ func (w *watch[T]) push(ev *store.Event[T]) bool {
 // overflow the watch until that snapshot has been delivered.
 func (w *watch[T]) replaying() bool {
 	return w.replay > 0
+}
+
+// merge adds a live event to merged. It counts only if it takes a new place.
+func (w *watch[T]) merge(ev *store.Event[T]) {
+	before := w.merged.Len()
+	w.merged.Add(ev)
+	w.live += w.merged.Len() - before
+}
+
+// admitMerge starts merging when live events not yet sent exceed capacity. It
+// also does so during replay, or the backlog could grow without limit behind a
+// snapshot nobody reads. Only deliver calls it.
+func (w *watch[T]) admitMerge() {
+	if w.merged != nil || w.live <= w.capacity {
+		return
+	}
+	w.merged = coalesce.New[T](w.wants)
+	w.live = 0
+	if w.sending != nil && w.sending.live {
+		w.live = 1
+	}
+	var replay []queued[T]
+	for _, q := range w.queue {
+		if q.live {
+			w.merge(q.ev)
+		} else {
+			replay = append(replay, q)
+		}
+	}
+	w.queue = replay
+}
+
+// next takes the oldest event waiting for delivery, or returns nil.
+func (w *watch[T]) next() *queued[T] {
+	if len(w.queue) > 0 {
+		q := w.queue[0]
+		w.queue[0] = queued[T]{}
+		w.queue = w.queue[1:]
+		return &q
+	}
+	if w.merged == nil {
+		return nil
+	}
+	ev := w.merged.Next()
+	if w.merged.Len() == 0 {
+		w.merged = nil
+	}
+	return &queued[T]{ev: ev, live: true}
 }
 
 // admitOverflow ends the watch when live events not yet sent exceed capacity.
@@ -291,17 +363,16 @@ func (w *watch[T]) deliver() {
 		// Replay does not count against BufferSize. Checking overflow while
 		// snapshot events are still queued would drop the rest of the replay
 		// if live writes arrived before the consumer started reading.
-		if !w.ended && !w.replaying() {
+		if w.coalesce {
+			w.admitMerge()
+		} else if !w.ended && !w.replaying() {
 			w.admitOverflow()
 		}
 		// Drain events already received even after the stream ends. finish
 		// keeps that queue for every terminal error, including overflow sent
 		// by the server. Client-side overflow clears the queue itself.
-		if w.sending == nil && len(w.queue) > 0 {
-			next := w.queue[0]
-			w.queue[0] = queued[T]{}
-			w.queue = w.queue[1:]
-			w.sending = &next
+		if w.sending == nil {
+			w.sending = w.next()
 		}
 		sending := w.sending
 		ended := w.ended

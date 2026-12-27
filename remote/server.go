@@ -294,6 +294,9 @@ func (h *server[T]) Watch(ctx context.Context, req *connect.Request[storev1.Watc
 	if n := req.Msg.GetBufferSize(); n > 0 {
 		opts = append(opts, store.WithBufferSize[T](int(n)))
 	}
+	if req.Msg.GetCoalesce() {
+		opts = append(opts, store.WithCoalescing[T]())
+	}
 
 	// The handler's context ends when the client goes away, which ends the
 	// store's watch with it.
