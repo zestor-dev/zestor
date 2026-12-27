@@ -102,7 +102,7 @@ type Pager[T any] interface {
 
 ### Updater[T any]
 
-Optional. Runs several reads and writes, on any keys and kinds, as one step. `Store` does not include it. `gomap` implements it.
+Optional. Runs several reads and writes, on any keys and kinds, as one step. `Store` does not include it. `gomap`, `sqlite`, and `postgres` implement it. The remote client does not, because `fn` cannot run on the server.
 
 ```go
 type Updater[T any] interface {
@@ -144,7 +144,7 @@ err := u.Update(ctx, func(tx store.Tx[User]) error {
 - Watchers get one event per key that changed overall, after the commit. A key that is created and then deleted, or set back to its old value, sends nothing.
 - `tx` is not safe for concurrent use, and fails with `ErrTxDone` after `Update` returns.
 
-For one key, `Set` and `SetFn` are faster.
+For one key, prefer `Set` and `SetFn`. On `sqlite` and `postgres`, each key `fn` uses is read from the database on its own. Before touching many keys of one kind, call `tx.List` for it: the later reads and writes then need no query until the commit.
 
 ---
 

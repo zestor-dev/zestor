@@ -1191,6 +1191,18 @@ func (s *storePG[T]) SetMany(ctx context.Context, kind string, values map[string
 	return tx.Commit(ctx)
 }
 
+// deleteStmt removes one key and, only if it existed, appends its outbox row.
+const deleteStmt = `
+WITH deleted AS (
+    DELETE FROM zestor_kv
+     WHERE ns_id = $1 AND kind = $2 AND key = $3
+    RETURNING value
+)
+INSERT INTO zestor_outbox(ns_id, kind, key, etype, value)
+SELECT $1, $2, $3, $4, value
+  FROM deleted
+RETURNING value`
+
 func (s *storePG[T]) Delete(ctx context.Context, kind, key string) (bool, T, error) {
 	var zero T
 	ctx, cancel, err := s.guardKind(ctx, kind)
@@ -1212,17 +1224,7 @@ func (s *storePG[T]) Delete(ctx context.Context, kind, key string) (bool, T, err
 	// as deleted here. RETURNING is empty when nothing was deleted, and the
 	// outbox row is inserted only from that same deleted row.
 	var prevBytes []byte
-	err = tx.QueryRow(ctx, `
-WITH deleted AS (
-    DELETE FROM zestor_kv
-     WHERE ns_id = $1 AND kind = $2 AND key = $3
-    RETURNING value
-)
-INSERT INTO zestor_outbox(ns_id, kind, key, etype, value)
-SELECT $1, $2, $3, $4, value
-  FROM deleted
-RETURNING value
-`, s.ns, kind, key, string(store.EventTypeDelete)).Scan(&prevBytes)
+	err = tx.QueryRow(ctx, deleteStmt, s.ns, kind, key, string(store.EventTypeDelete)).Scan(&prevBytes)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, zero, nil

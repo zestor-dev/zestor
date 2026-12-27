@@ -77,6 +77,7 @@ protocol (binary and JSON) and over gRPC.
   Another writer can change the key and restore it. Give `ctx` a deadline to
   bound contention with other writers. `fn` does not hold the store's write lock,
   and may call the store.
+- **`Update`** is not available: the client does not implement `store.Updater`.
 - **`List` filters** run on the client, after the whole kind is fetched.
   `List`, `Keys`, `Values`, and `GetAll` are each one call. `ListPage`,
   `KeysPage`, and `GetAllPage` read one page, in ascending key order, and a

@@ -174,8 +174,8 @@ All methods take a `context.Context` as their first argument.
 | `SetFn(ctx, kind, key, fn)` | Atomically update a value using a transform function. `fn` must leave the previous value and nested data unchanged; copy before editing |
 | `Delete(ctx, kind, key)` | Delete a value |
 
-`gomap` also implements the optional `store.Updater` interface, which reads and
-writes several keys and kinds as one step:
+`gomap`, `sqlite`, and `postgres` also implement the optional `store.Updater`
+interface, which reads and writes several keys and kinds as one step:
 
 ```go
 if u, ok := s.(store.Updater[User]); ok {
