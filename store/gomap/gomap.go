@@ -109,15 +109,6 @@ func (s *memStore[T]) pageKeys(kind string, after *string, limit int) []string {
 	return smallestKeys(s.kinds[kind], after, limit)
 }
 
-func cloneMap[T any](in map[string]T) map[string]T {
-	if in == nil {
-		return map[string]T{}
-	}
-	out := make(map[string]T, len(in))
-	maps.Copy(out, in)
-	return out
-}
-
 func (s *memStore[T]) Get(ctx context.Context, kind, key string) (T, bool, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {
@@ -506,7 +497,7 @@ func (s *memStore[T]) GetAll(ctx context.Context) (map[string]map[string]T, erro
 	}
 	out := make(map[string]map[string]T, len(s.kinds))
 	for kind, m := range s.kinds {
-		out[kind] = cloneMap(m)
+		out[kind] = maps.Clone(m)
 	}
 	return out, nil
 }
