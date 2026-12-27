@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/http"
 	"slices"
 	"sync"
 
@@ -23,6 +24,8 @@ type Client[T any] struct {
 	rpc   storev1connect.StoreServiceClient
 	codec codec.Codec
 	known map[string]error
+	// ownHTTP is the client's own connection pool, or nil if the caller gave one.
+	ownHTTP *http.Client
 
 	mu       sync.Mutex
 	closed   bool
@@ -41,12 +44,19 @@ func NewClient[T any](baseURL string, c codec.Codec, opts ...Option) *Client[T] 
 	for _, err := range o.known {
 		known[err.Error()] = err
 	}
-	return &Client[T]{
-		rpc:     storev1connect.NewStoreServiceClient(o.httpClient, baseURL, o.clientOpts...),
+	client := &Client[T]{
 		codec:   c,
 		known:   known,
 		watches: make(map[*watch[T]]struct{}),
 	}
+	if o.httpClient == nil {
+		o.httpClient = defaultHTTPClient()
+		if o.httpClient != http.DefaultClient {
+			client.ownHTTP = o.httpClient.(*http.Client)
+		}
+	}
+	client.rpc = storev1connect.NewStoreServiceClient(o.httpClient, baseURL, o.clientOpts...)
+	return client
 }
 
 // guard rejects calls on a closed client and honours an already-cancelled
@@ -445,5 +455,8 @@ func (c *Client[T]) Close() error {
 		w.close()
 	}
 	c.inflight.Wait()
+	if c.ownHTTP != nil {
+		c.ownHTTP.CloseIdleConnections()
+	}
 	return nil
 }

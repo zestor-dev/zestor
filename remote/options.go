@@ -15,6 +15,30 @@ type Option func(*options)
 // call. A larger page used to let one request reserve an unbounded result.
 const DefaultMaxPageSize = 10_000
 
+// compressMinBytes is the smallest message a handler compresses. Connect
+// compresses every message by default, which for a small value or watch event
+// costs far more time than the bytes it saves.
+const compressMinBytes = 1024
+
+// maxIdleConns is how many idle connections per server a Client keeps by
+// default. net/http keeps 2, so more concurrent calls than that would open and
+// close a connection for nearly every call.
+const maxIdleConns = 64
+
+// defaultHTTPClient returns http.DefaultClient with room for concurrent calls.
+// If the application replaced its transport, it is used as it is.
+func defaultHTTPClient() *http.Client {
+	t, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || http.DefaultClient.Transport != nil {
+		return http.DefaultClient
+	}
+	t = t.Clone()
+	t.MaxIdleConnsPerHost = max(t.MaxIdleConnsPerHost, maxIdleConns)
+	c := *http.DefaultClient
+	c.Transport = t
+	return &c
+}
+
 type options struct {
 	known       []error
 	httpClient  connect.HTTPClient
@@ -24,7 +48,10 @@ type options struct {
 }
 
 func buildOptions(opts []Option) options {
-	o := options{httpClient: http.DefaultClient, maxPageSize: DefaultMaxPageSize}
+	o := options{
+		maxPageSize: DefaultMaxPageSize,
+		handlerOpts: []connect.HandlerOption{connect.WithCompressMinBytes(compressMinBytes)},
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
@@ -50,9 +77,9 @@ func WithErrors(errs ...error) Option {
 	}
 }
 
-// WithHTTPClient sets the HTTP client a Client uses. The default is
-// http.DefaultClient, which speaks HTTP/1.1 to plain http URLs; gRPC needs a
-// client that speaks HTTP/2.
+// WithHTTPClient sets the HTTP client a Client uses. The default behaves like
+// http.DefaultClient but keeps more idle connections. It speaks HTTP/1.1 to
+// plain http URLs; gRPC needs a client that speaks HTTP/2.
 func WithHTTPClient(c connect.HTTPClient) Option {
 	return func(o *options) {
 		if c != nil {
@@ -68,7 +95,8 @@ func WithClientOptions(opts ...connect.ClientOption) Option {
 }
 
 // WithHandlerOptions passes options to the underlying Connect handler, for
-// example an interceptor that checks credentials.
+// example an interceptor that checks credentials. Messages under 1 KB are not
+// compressed unless connect.WithCompressMinBytes is given here.
 func WithHandlerOptions(opts ...connect.HandlerOption) Option {
 	return func(o *options) { o.handlerOpts = append(o.handlerOpts, opts...) }
 }

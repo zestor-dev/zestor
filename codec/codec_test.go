@@ -157,3 +157,25 @@ func TestProtobufMarshalIsDeterministic(t *testing.T) {
 		}
 	}
 }
+
+// Values that hold no message are refused, not dereferenced.
+func TestProtobufRejectsNil(t *testing.T) {
+	c := &Protobuf{}
+	var nilMsg *wrapperspb.StringValue
+	for _, v := range []any{nil, nilMsg, "text"} {
+		if _, err := c.Marshal(v); err == nil {
+			t.Errorf("Marshal(%#v) succeeded", v)
+		}
+	}
+	var nilPtr **wrapperspb.StringValue
+	for _, v := range []any{nil, "text", nilMsg, nilPtr} {
+		if err := c.Unmarshal(nil, v); err == nil {
+			t.Errorf("Unmarshal into %#v succeeded", v)
+		}
+	}
+	text := "text"
+	ptr := &text
+	if err := c.Unmarshal(nil, &ptr); err == nil {
+		t.Error("Unmarshal into a pointer to another type succeeded")
+	}
+}

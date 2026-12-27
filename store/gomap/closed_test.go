@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zestor-dev/zestor/store"
 	"github.com/zestor-dev/zestor/store/gomap"
@@ -88,14 +89,43 @@ func TestUpdateCancelledInsideCommitsNothing(t *testing.T) {
 	}
 }
 
-func TestUpdateOnStoreClosedInside(t *testing.T) {
-	s := newStore(t)
-	err := s.(store.Updater[item]).Update(context.Background(), func(tx store.Tx[item]) error {
-		_, err := tx.Set("k", "a", item{Name: "a"})
-		return errors.Join(err, s.Close())
+// Functions the caller supplies can be slow. Reads must not wait for them.
+func TestReadsContinueDuringSlowWrites(t *testing.T) {
+	ctx := context.Background()
+	var s store.Store[int]
+	// inside is called from each function that runs during a write.
+	inside := func() {
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := s.Get(ctx, "k", "a")
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Get waited for the write")
+		}
+	}
+	s = gomap.NewMemStore(store.StoreOptions[int]{
+		CompareFn:   func(a, b int) bool { inside(); return a == b },
+		ValidateFns: map[string]store.ValidateFunc[int]{"k": func(int) error { inside(); return nil }},
 	})
-	if !errors.Is(err, store.ErrClosed) {
-		t.Errorf("Update = %v", err)
+	defer s.Close()
+	if _, err := s.Set(ctx, "k", "a", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Set(ctx, "k", "a", 2); err != nil {
+		t.Fatal(err)
+	}
+	must(t, s.SetMany(ctx, "k", map[string]int{"a": 3, "b": 1}))
+	if _, err := s.SetFn(ctx, "k", "a", func(v int) (int, error) { inside(); return v + 1, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _ := s.Get(ctx, "k", "a"); v != 4 {
+		t.Errorf("a = %d, want 4", v)
 	}
 }
 

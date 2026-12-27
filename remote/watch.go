@@ -142,14 +142,12 @@ type watch[T any] struct {
 
 	mu sync.Mutex
 	// queue holds events received and not yet taken for delivery. sending is
-	// the event deliver is currently handing to the consumer. live and replay
-	// count events that have not yet been sent, including sending. Those
-	// counts make overflow and replay checks O(1): scanning the queue on
-	// every delivery made a delayed snapshot cost grow with n².
+	// the event deliver is currently handing to the consumer. live counts live
+	// events that have not yet been sent, including sending, so that checking
+	// for overflow does not scan the queue on every delivery.
 	queue   []queued[T]
 	sending *queued[T]
 	live    int
-	replay  int
 	// merged holds the live events from the moment a coalescing watch goes over
 	// capacity until the consumer has taken all of them. queue then holds only
 	// replayed events, which go first.
@@ -181,20 +179,11 @@ func (w *watch[T]) push(ev *store.Event[T]) bool {
 		w.merge(ev)
 		return true
 	}
-	if ev.Replay {
-		w.replay++
-	} else {
+	if !ev.Replay {
 		w.live++
 	}
 	w.queue = append(w.queue, queued[T]{ev: ev, live: !ev.Replay})
 	return true
-}
-
-// replaying reports whether a snapshot event is still waiting to be sent.
-// Live events that arrive during replay stay queued behind it, and must not
-// overflow the watch until that snapshot has been delivered.
-func (w *watch[T]) replaying() bool {
-	return w.replay > 0
 }
 
 // merge adds a live event to merged. It counts only if it takes a new place.
@@ -360,12 +349,13 @@ func (w *watch[T]) deliver() {
 	defer w.cancel()
 	for {
 		w.mu.Lock()
-		// Replay does not count against BufferSize. Checking overflow while
-		// snapshot events are still queued would drop the rest of the replay
-		// if live writes arrived before the consumer started reading.
+		// The server sends the whole replay before the first live event, so by
+		// the time live events exceed BufferSize the replay is all queued, and
+		// admitOverflow keeps it. Waiting for the replay to be read first would
+		// let live events pile up without limit behind a stuck consumer.
 		if w.coalesce {
 			w.admitMerge()
-		} else if !w.ended && !w.replaying() {
+		} else if !w.ended {
 			w.admitOverflow()
 		}
 		// Drain events already received even after the stream ends. finish
@@ -385,8 +375,6 @@ func (w *watch[T]) deliver() {
 				w.mu.Lock()
 				if w.sending.live {
 					w.live--
-				} else {
-					w.replay--
 				}
 				w.sending = nil
 				w.mu.Unlock()

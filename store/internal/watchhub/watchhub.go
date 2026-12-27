@@ -362,7 +362,10 @@ func (s *sub[T]) run(ctx context.Context) {
 			}
 		}
 		overflowed := s.overflowed
-		failed := s.failed
+		// Events published ahead of Fail may have arrived since admit. They go
+		// out first, on the next iteration.
+		failed := s.failed && len(s.incoming) == 0
+		admitMore := s.failed && !failed
 		failErr := s.failErr
 		s.mu.Unlock()
 
@@ -382,6 +385,9 @@ func (s *sub[T]) run(ctx context.Context) {
 				s.reportClosed(ctx)
 				return
 			}
+			continue
+		}
+		if admitMore {
 			continue
 		}
 
@@ -415,10 +421,6 @@ func (s *sub[T]) run(ctx context.Context) {
 	}
 }
 
-// reportClosed delivers ErrClosed to a consumer that is waiting for an event.
-// The send does not block. Close waits for run to return, so blocking here
-// would deadlock it against a consumer that is not reading; a consumer that is
-// waiting has room, because it has already taken whatever the channel held.
 // fail marks the watch done once the events already queued have been
 // delivered. It does not drop that queue: those events happened.
 func (s *sub[T]) fail(err error) {
@@ -456,6 +458,10 @@ func (s *sub[T]) sendReplay(ctx context.Context, ev *store.Event[T]) bool {
 	}
 }
 
+// reportClosed delivers ErrClosed to a consumer that is waiting for an event.
+// The send does not block. Close waits for run to return, so blocking here
+// would deadlock it against a consumer that is not reading; a consumer that is
+// waiting has room, because it has already taken whatever the channel held.
 func (s *sub[T]) reportClosed(ctx context.Context) {
 	if ctx.Err() != nil {
 		return

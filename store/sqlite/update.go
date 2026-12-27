@@ -102,8 +102,6 @@ func (s *sqLiteStore[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) err
 			return err
 		}
 	}
-	// If another process committed since fn's first read, SQLite fails the first
-	// write above with SQLITE_BUSY, so a decision made on old data is not stored.
 	if err := stx.Commit(); err != nil {
 		return err
 	}

@@ -86,6 +86,7 @@ type Options struct {
 
 type sqLiteStore[T any] struct {
 	db    *sql.DB
+	get   *sql.Stmt // getQuery
 	codec codec.Codec
 
 	// writeMu serializes writes with their event publication. SQLite already
@@ -136,7 +137,15 @@ func NewWithStoreOptions[T any](ctx context.Context, o Options, so store.StoreOp
 		// busy_timeout is per connection, so it goes in the DSN, which the
 		// driver applies to every connection the pool opens. Running the PRAGMA
 		// once through the *sql.DB would reach a single pooled connection.
-		dsn = withPragma(dsn, fmt.Sprintf("busy_timeout(%d)", o.BusyTimeout.Milliseconds()))
+		dsn = withParam(dsn, "_pragma", fmt.Sprintf("busy_timeout(%d)", o.BusyTimeout.Milliseconds()))
+	}
+
+	// Take the write lock when a transaction begins. One that reads first and
+	// takes the lock at its first write fails at once with SQLITE_BUSY if another
+	// process wrote in between, and busy_timeout does not apply to that. Only
+	// writes use a transaction here, so reads are not affected.
+	if !strings.Contains(dsn, "_txlock=") {
+		dsn = withParam(dsn, "_txlock", "immediate")
 	}
 
 	db, err := sql.Open("sqlite", dsn)
@@ -164,8 +173,15 @@ func NewWithStoreOptions[T any](ctx context.Context, o Options, so store.StoreOp
 		return nil, err
 	}
 
+	get, err := db.PrepareContext(ctx, getQuery)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
 	return &sqLiteStore[T]{
 		db:          db,
+		get:         get,
 		codec:       o.Codec,
 		hub:         watchhub.New[T](),
 		validateFns: maps.Clone(so.ValidateFns),
@@ -206,13 +222,13 @@ func isMemoryDSN(dsn string) bool {
 	return strings.Contains(dsn, ":memory:") || strings.Contains(dsn, "mode=memory")
 }
 
-// withPragma appends a _pragma query parameter to dsn.
-func withPragma(dsn, pragma string) string {
+// withParam appends a query parameter to dsn.
+func withParam(dsn, name, value string) string {
 	sep := "?"
 	if strings.Contains(dsn, "?") {
 		sep = "&"
 	}
-	return dsn + sep + "_pragma=" + url.QueryEscape(pragma)
+	return dsn + sep + name + "=" + url.QueryEscape(value)
 }
 
 // guard rejects operations on a closed store, and honours an already-cancelled
@@ -255,7 +271,7 @@ func (s *sqLiteStore[T]) Get(ctx context.Context, kind, key string) (T, bool, er
 	defer s.done()
 
 	var blob []byte
-	row := s.db.QueryRowContext(ctx, getQuery, kind, key)
+	row := s.get.QueryRowContext(ctx, kind, key)
 	if err := row.Scan(&blob); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return zero, false, nil
@@ -752,7 +768,7 @@ func (s *sqLiteStore[T]) Close() error {
 	// result. Anything that starts afterwards is rejected by guard.
 	s.inflight.Wait()
 	s.hub.Close()
-	return s.db.Close()
+	return errors.Join(s.get.Close(), s.db.Close())
 }
 
 // Dump implements store.Dumper.
@@ -802,7 +818,7 @@ func (s *sqLiteStore[T]) GetAll(ctx context.Context) (map[string]map[string]T, e
 	}
 	defer s.done()
 
-	rows, err := s.db.QueryContext(ctx, `SELECT kind, key, value FROM zestor_kv ORDER BY kind, key;`)
+	rows, err := s.db.QueryContext(ctx, `SELECT kind, key, value FROM zestor_kv;`)
 	if err != nil {
 		return nil, err
 	}
