@@ -140,6 +140,7 @@ err := u.Update(ctx, func(tx store.Tx[User]) error {
 - If `fn` returns an error or panics, nothing is written and no event is sent. `Update` returns the error as is.
 - No other write runs between the reads in `fn` and the commit. Readers see all of the writes or none.
 - `tx` sees its own writes. Names, validation, and `CompareFn` work as they do for `Set`, and values must not be modified, as with `SetFn`.
+- On `sqlite` and `postgres`, `tx.Set` can replace a stored value that no longer decodes, as `Set` can, unless the store has a `CompareFn`. `tx.Get`, `tx.List`, and `tx.Delete` fail on such a value. `tx.List` keeps failing until the replacement is committed.
 - `fn` runs once, while other writers wait. Keep it short, and use only `tx` inside it: calling the store can deadlock.
 - Watchers get one event per key that changed overall, after the commit. A key that is created and then deleted, or set back to its old value, sends nothing.
 - `tx` is not safe for concurrent use, and fails with `ErrTxDone` after `Update` returns.

@@ -237,3 +237,36 @@ func BenchmarkSetMany3Into10k(b *testing.B) {
 		}
 	}
 }
+
+// Writes some keys of a kind that holds 10,000, with and without reading the
+// kind with List first, which saves a query per key.
+func BenchmarkUpdate(b *testing.B) {
+	for _, n := range []int{1, 100, 1000} {
+		for _, list := range []bool{false, true} {
+			b.Run(fmt.Sprintf("keys=%d/list=%v", n, list), func(b *testing.B) {
+				s := benchStore(b).(store.Updater[TestData])
+				ctx := context.Background()
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; b.Loop(); i++ {
+					err := s.Update(ctx, func(tx store.Tx[TestData]) error {
+						if list {
+							if _, err := tx.List("k"); err != nil {
+								return err
+							}
+						}
+						for k := range n {
+							if _, err := tx.Set("k", fmt.Sprintf("k%05d", k), TestData{Name: "s", Value: i + 1}); err != nil {
+								return err
+							}
+						}
+						return nil
+					})
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
