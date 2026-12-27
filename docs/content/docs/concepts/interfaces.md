@@ -51,6 +51,8 @@ type Store[T any] interface {
 }
 ```
 
+Some backends also implement optional interfaces that `Store` does not include: `Dumper`, `Pager`, and `Updater`. Find out with a type assertion, for example `u, ok := s.(store.Updater[User])`. A wrapper that embeds `Store` hides them. See the [API reference](../../api/store/).
+
 ## Why Interface Segregation?
 
 ### 1. Principle of Least Privilege

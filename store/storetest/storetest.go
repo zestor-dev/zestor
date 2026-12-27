@@ -13,8 +13,8 @@
 //	    })
 //	}
 //
-// A backend that implements store.Dumper or store.Pager is exercised for it
-// too; one that does not simply skips that case.
+// A backend that implements store.Dumper, store.Pager, or store.Updater is
+// exercised for it too; one that does not simply skips those cases.
 package storetest
 
 import (
@@ -22,10 +22,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,6 +152,15 @@ func Run(t *testing.T, cfg Config) {
 		// --- optional Dumper and Pager ----------------------------------
 		{"DumperWritesEveryKey", testDumperWritesEveryKey},
 		{"PagesWalkInOrder", testPagesWalkInOrder},
+
+		// --- optional Updater --------------------------------------------
+		{"UpdateIsAtomic", testUpdateIsAtomic},
+		{"UpdateNetEvents", testUpdateNetEvents},
+		{"UpdateSerializes", testUpdateSerializes},
+		{"UpdateRejects", testUpdateRejects},
+		{"UpdateListSeesOwnWrites", testUpdateListSeesOwnWrites},
+		{"UpdateIsAtomicToReaders", testUpdateIsAtomicToReaders},
+		{"UpdateHonoursOptions", testUpdateHonoursOptions},
 
 		// --- optional capabilities ---------------------------------------
 		{"ValidationRejectsWrites", testValidationRejectsWrites},
@@ -1640,5 +1651,316 @@ func testCompareFnSuppressesUpdates(t *testing.T, cfg Config) {
 	}
 	if ev := recv(t, cfg, ch); ev.EventType != store.EventTypeUpdate || ev.Object.Name != "b" {
 		t.Errorf("got %s %+v, want an update to Name=b", ev.EventType, ev.Object)
+	}
+}
+
+func updater(t *testing.T, s store.Store[Value]) store.Updater[Value] {
+	t.Helper()
+	u, ok := s.(store.Updater[Value])
+	if !ok {
+		t.Skip("backend does not implement store.Updater")
+	}
+	return u
+}
+
+func testUpdateIsAtomic(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	u := updater(t, s)
+	ctx := context.Background()
+	mustSet(t, s, "k", "a", Value{Name: "a", N: 1})
+	ch := watchCtx(t, cfg, s, "k")
+	boom := errors.New("boom")
+	work := func(tx store.Tx[Value]) {
+		if _, err := tx.Set("k", "a", Value{Name: "a", N: 2}); err != nil {
+			t.Error(err)
+		}
+		if _, err := tx.Set("other", "b", Value{Name: "b"}); err != nil {
+			t.Error(err)
+		}
+		if v, ok, err := tx.Get("k", "a"); err != nil || !ok || v.N != 2 {
+			t.Errorf("tx.Get = %+v %v %v, want its own write", v, ok, err)
+		}
+	}
+	if err := u.Update(ctx, func(tx store.Tx[Value]) error { work(tx); return boom }); !errors.Is(err, boom) {
+		t.Fatalf("Update = %v, want fn's error", err)
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_ = u.Update(ctx, func(tx store.Tx[Value]) error { work(tx); panic("boom") })
+	}()
+	if v, _, _ := s.Get(ctx, "k", "a"); v.N != 1 {
+		t.Errorf("a failed Update left N=%d", v.N)
+	}
+	if n, _ := s.Count(ctx, "other"); n != 0 {
+		t.Errorf("a failed Update left %d entries", n)
+	}
+	expectNoEvent(t, cfg, ch)
+	if err := u.Update(ctx, func(tx store.Tx[Value]) error { work(tx); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _ := s.Get(ctx, "k", "a"); v.N != 2 {
+		t.Errorf("N=%d after commit, want 2", v.N)
+	}
+	if ev := recv(t, cfg, ch); ev.EventType != store.EventTypeUpdate || ev.Object.N != 2 {
+		t.Errorf("event = %+v", ev)
+	}
+}
+
+func testUpdateNetEvents(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	u := updater(t, s)
+	for _, k := range []string{"same", "gone", "back", "upd"} {
+		mustSet(t, s, "k", k, Value{Name: k, N: 1})
+	}
+	ch := watchCtx(t, cfg, s, "k")
+	err := u.Update(context.Background(), func(tx store.Tx[Value]) error {
+		set := func(k string, n int) {
+			if _, err := tx.Set("k", k, Value{Name: k, N: n}); err != nil {
+				t.Error(err)
+			}
+		}
+		del := func(k string) {
+			if _, _, err := tx.Delete("k", k); err != nil {
+				t.Error(err)
+			}
+		}
+		set("same", 5)
+		set("same", 1)
+		set("temp", 1)
+		del("temp")
+		del("back")
+		set("back", 2)
+		del("gone")
+		set("upd", 2)
+		set("upd", 3)
+		set("new", 1)
+		got, err := tx.List("k")
+		if err != nil || len(got) != 4 || got["upd"].N != 3 {
+			t.Errorf("tx.List = %v %v", got, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, ev := range recvN(t, cfg, ch, 4) {
+		got = append(got, fmt.Sprintf("%s %s %d", ev.EventType, ev.Name, ev.Object.N))
+	}
+	if want := []string{"update back 2", "delete gone 1", "update upd 3", "create new 1"}; !slices.Equal(got, want) {
+		t.Errorf("events %q, want %q", got, want)
+	}
+	expectNoEvent(t, cfg, ch)
+}
+
+func testUpdateSerializes(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	u := updater(t, s)
+	ctx := context.Background()
+	var created atomic.Int64
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 10 {
+				err := u.Update(ctx, func(tx store.Tx[Value]) error {
+					if _, ok, err := tx.Get("once", fmt.Sprint(i)); err != nil {
+						return err
+					} else if !ok {
+						created.Add(1)
+						if _, err := tx.Set("once", fmt.Sprint(i), Value{}); err != nil {
+							return err
+						}
+					}
+					v, _, err := tx.Get("k", "n")
+					if err != nil {
+						return err
+					}
+					v.N++
+					_, err = tx.Set("k", "n", v)
+					return err
+				})
+				if err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if v, _, _ := s.Get(ctx, "k", "n"); v.N != 80 {
+		t.Errorf("counter = %d, want 80", v.N)
+	}
+	if created.Load() != 10 {
+		t.Errorf("%d creates won, want 10", created.Load())
+	}
+}
+
+func testUpdateRejects(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	u := updater(t, s)
+	ctx, cancel := context.WithCancel(context.Background())
+	err := u.Update(ctx, func(tx store.Tx[Value]) error {
+		if _, err := tx.Set("k", "cancelled", Value{}); err != nil {
+			t.Error(err)
+		}
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("ctx cancelled during fn: %v", err)
+	}
+	if err := u.Update(ctx, func(store.Tx[Value]) error { t.Error("fn ran with a cancelled ctx"); return nil }); !errors.Is(err, context.Canceled) {
+		t.Errorf("ctx cancelled before Update: %v", err)
+	}
+	if n, _ := s.Count(context.Background(), "k"); n != 0 {
+		t.Errorf("a cancelled Update wrote %d entries", n)
+	}
+	var kept store.Tx[Value]
+	if err := u.Update(context.Background(), func(tx store.Tx[Value]) error {
+		kept = tx
+		if _, err := tx.Set("", "a", Value{}); !errors.Is(err, store.ErrKindRequired) {
+			t.Errorf("empty kind: %v", err)
+		}
+		if _, err := tx.Set("k", longName(store.MaxKeyLen+1), Value{}); !errors.Is(err, store.ErrNameTooLong) {
+			t.Errorf("long key: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kept.Set("k", "a", Value{}); !errors.Is(err, store.ErrTxDone) {
+		t.Errorf("tx used after Update: %v, want ErrTxDone", err)
+	}
+	_ = s.Close()
+	if err := u.Update(context.Background(), func(store.Tx[Value]) error { return nil }); !errors.Is(err, store.ErrClosed) {
+		t.Errorf("Update after Close: %v, want ErrClosed", err)
+	}
+}
+
+// Writes made before and after the first List of a kind must both show in later
+// reads, and the returned map must be the caller's own.
+func testUpdateListSeesOwnWrites(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	u := updater(t, s)
+	for _, k := range []string{"a", "b", "c", "d"} {
+		mustSet(t, s, "k", k, Value{N: 1})
+	}
+	err := u.Update(context.Background(), func(tx store.Tx[Value]) error {
+		set := func(k string, n int) {
+			if _, err := tx.Set("k", k, Value{N: n}); err != nil {
+				t.Error(err)
+			}
+		}
+		del := func(k string) {
+			if existed, _, err := tx.Delete("k", k); err != nil || !existed {
+				t.Errorf("Delete(%q) = %v, %v", k, existed, err)
+			}
+		}
+		check := func(want map[string]int, filters ...store.FilterFunc[Value]) {
+			t.Helper()
+			got, err := tx.List("k", filters...)
+			ns := map[string]int{}
+			for k, v := range got {
+				ns[k] = v.N
+			}
+			if err != nil || !maps.Equal(ns, want) {
+				t.Errorf("List = %v, %v, want %v", ns, err, want)
+			}
+			clear(got)
+		}
+		set("a", 2)
+		del("b")
+		check(map[string]int{"a": 2, "c": 1, "d": 1})
+		set("c", 2)
+		del("d")
+		set("e", 2)
+		check(map[string]int{"a": 2, "c": 2, "e": 2})
+		check(map[string]int{"c": 2}, func(k string, v Value) bool { return k == "c" })
+		if _, ok, err := tx.Get("k", "d"); ok || err != nil {
+			t.Errorf("Get of a deleted key = %v, %v", ok, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.Count(context.Background(), "k"); n != 3 {
+		t.Errorf("%d entries after commit, want 3", n)
+	}
+}
+
+// An Update that moves an entry between keys: a reader must always see exactly
+// one of them.
+func testUpdateIsAtomicToReaders(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	u := updater(t, s)
+	ctx := context.Background()
+	mustSet(t, s, "k", "a", Value{Name: "x"})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		from, to := "a", "b"
+		for range 50 {
+			err := u.Update(ctx, func(tx store.Tx[Value]) error {
+				_, v, err := tx.Delete("k", from)
+				if err != nil {
+					return err
+				}
+				_, err = tx.Set("k", to, v)
+				return err
+			})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			from, to = to, from
+		}
+	}()
+	for {
+		m, err := s.List(ctx, "k")
+		if err != nil || len(m) != 1 {
+			t.Errorf("List during Update = %v, %v, want one entry", m, err)
+			<-done
+			return
+		}
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
+}
+
+func testUpdateHonoursOptions(t *testing.T, cfg Config) {
+	if cfg.NewWithOptions == nil {
+		t.Skip("backend does not support StoreOptions")
+	}
+	s := cfg.NewWithOptions(t, store.StoreOptions[Value]{
+		ValidateFns: map[string]store.ValidateFunc[Value]{"k": func(v Value) error {
+			if v.N < 0 {
+				return ErrInvalid
+			}
+			return nil
+		}},
+		CompareFn: func(prev, next Value) bool { return prev.N == next.N },
+	})
+	t.Cleanup(func() { _ = s.Close() })
+	u := updater(t, s)
+	mustSet(t, s, "k", "a", Value{Name: "first", N: 1})
+	err := u.Update(context.Background(), func(tx store.Tx[Value]) error {
+		if _, err := tx.Set("k", "a", Value{N: -1}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("invalid value: %v, want ErrInvalid", err)
+		}
+		if res, err := tx.Set("k", "a", Value{Name: "second", N: 1}); err != nil || res != store.SetUnchanged {
+			t.Errorf("value equal by CompareFn: %v, %v, want unchanged", res, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _ := s.Get(context.Background(), "k", "a"); v.Name != "first" {
+		t.Errorf("stored %+v, want the first value", v)
 	}
 }

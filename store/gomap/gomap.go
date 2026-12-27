@@ -16,7 +16,11 @@ import (
 )
 
 type memStore[T any] struct {
-	mu sync.RWMutex
+	// writeMu is held by every write, and by Update while its callback runs.
+	// mu is taken after it, and only to change the maps, so reads continue
+	// during a long Update. A writer may read the maps without mu.
+	writeMu sync.Mutex
+	mu      sync.RWMutex
 	// kind -> (key -> obj)
 	kinds map[string]map[string]T
 	// order is the sorted key index used by the page methods. It is nil
@@ -224,6 +228,8 @@ func (s *memStore[T]) Set(ctx context.Context, kind, key string, value T) (store
 	if err := store.CheckName(kind, key); err != nil {
 		return store.SetUnchanged, err
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -272,6 +278,8 @@ func (s *memStore[T]) SetMany(ctx context.Context, kind string, values map[strin
 			return err
 		}
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -342,6 +350,8 @@ func (s *memStore[T]) Delete(ctx context.Context, kind, key string) (bool, T, er
 	if err := requireKind(kind); err != nil {
 		return false, zero, err
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -367,6 +377,8 @@ func (s *memStore[T]) SetFn(ctx context.Context, kind, key string, fn func(v T) 
 	if err := requireKind(kind); err != nil {
 		return false, err
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
