@@ -50,6 +50,8 @@ type Writer[T any] interface {
 
 `SetFn`, `ValidateFunc`, and `CompareFunc` run during a write. They must not call back into the store.
 
+`Set` and `SetMany` reject a kind longer than `MaxKindLen` or a key longer than `MaxKeyLen` with `ErrNameTooLong`. Both limits are 1024 bytes, on every backend. They count bytes, so non-ASCII text reaches them in fewer characters. One long key rejects a whole `SetMany`. Reads, `SetFn`, and `Delete` do not check, so an entry stored by an older version can still be read, updated with `SetFn`, and removed.
+
 ### Watcher[T any]
 
 Watch access to the store.
@@ -248,6 +250,7 @@ var (
     ErrClosed       = errors.New("store closed")
     ErrKeyNotFound  = errors.New("key not found")
     ErrKindRequired = errors.New("kind required")
+    ErrNameTooLong  = errors.New("name too long")
 )
 ```
 

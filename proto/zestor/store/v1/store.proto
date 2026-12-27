@@ -250,6 +250,8 @@ enum FailureReason {
   // as a validation error. code names it, so a client that knows the same
   // error can return it.
   FAILURE_REASON_APPLICATION = 7;
+  // NAME_TOO_LONG means a write named a kind or key over the store's limit.
+  FAILURE_REASON_NAME_TOO_LONG = 8;
 }
 
 // Failure names the store error behind a failed call or a watch that ended.
