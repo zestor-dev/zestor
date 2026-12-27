@@ -40,6 +40,21 @@ func TestKindIndexInsertManyMergesSortedKeys(t *testing.T) {
 	}
 }
 
+func TestKindIndexDeleteMany(t *testing.T) {
+	for _, tt := range []struct{ del, want []string }{
+		{nil, []string{"a", "b", "c", "d"}},
+		{[]string{"a", "d"}, []string{"b", "c"}},
+		{[]string{"0", "b", "bb", "c", "z"}, []string{"a", "d"}},
+		{[]string{"a", "b", "c", "d"}, nil},
+	} {
+		idx := kindIndex{keys: []string{"a", "b", "c", "d"}}
+		idx.deleteMany(tt.del)
+		if !slices.Equal(idx.keys, tt.want) {
+			t.Errorf("deleteMany(%q) left %q, want %q", tt.del, idx.keys, tt.want)
+		}
+	}
+}
+
 func TestKindIndexDeleteMissingIsNoop(t *testing.T) {
 	idx := kindIndex{keys: []string{"a", "c"}}
 	idx.delete("b")

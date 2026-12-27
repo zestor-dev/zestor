@@ -20,6 +20,7 @@ The `gomap` package provides a high-performance in-memory implementation of the 
 - **Full Watch Support**: Real-time event notifications
 - **Validation Hooks**: Per-kind validation functions
 - **Custom Comparison**: Control when updates trigger events
+- **Transactions**: `Update` reads and writes several keys and kinds as one step
 
 ## Quick Start
 
@@ -137,8 +138,9 @@ for event := range ch {
 All operations are protected by `sync.RWMutex`:
 - **Read operations** (Get, List, Count, Keys, Values): Use read lock (concurrent)
 - **Write operations** (Set, Delete, SetFn, SetMany): Use write lock (exclusive)
+- **`Update`**: Other writers wait while its callback runs. Readers wait only for the commit
 
-`List` filters run under the read lock; `SetFn`, validators, and comparators run under the write lock. They must not call back into the store.
+`List` filters run under the read lock; `SetFn`, validators, and comparators run under the write lock, and an `Update` callback holds up other writers. None of them may call back into the store.
 
 ```go
 // Safe to call from multiple goroutines
@@ -171,14 +173,14 @@ import (
     "github.com/zestor-dev/zestor/store"
 )
 
-type Target struct {
-    Addresses []string
+type User struct {
+    Emails []string
 }
 
-func addAddress(ctx context.Context, s store.Writer[Target], key, addr string) (bool, error) {
-    return s.SetFn(ctx, "targets", key, func(prev Target) (Target, error) {
+func addEmail(ctx context.Context, s store.Writer[User], key, email string) (bool, error) {
+    return s.SetFn(ctx, "users", key, func(prev User) (User, error) {
         next := prev
-        next.Addresses = append(slices.Clone(prev.Addresses), addr)
+        next.Emails = append(slices.Clone(prev.Emails), email)
         return next, nil
     })
 }

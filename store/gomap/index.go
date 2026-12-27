@@ -71,6 +71,22 @@ func (x *kindIndex) delete(key string) {
 	x.keys = slices.Delete(x.keys, i, i+1)
 }
 
+// deleteMany removes keys in one pass. keys must be sorted.
+func (x *kindIndex) deleteMany(keys []string) {
+	kept, from := 0, 0
+	for _, key := range keys {
+		i, found := slices.BinarySearch(x.keys[from:], key)
+		if !found {
+			continue
+		}
+		kept += copy(x.keys[kept:], x.keys[from:from+i])
+		from += i + 1
+	}
+	kept += copy(x.keys[kept:], x.keys[from:])
+	clear(x.keys[kept:])
+	x.keys = x.keys[:kept]
+}
+
 // page returns up to limit keys strictly after `after`. A missing after key
 // still means "strictly greater", matching Pager.
 func (x *kindIndex) page(after *string, limit int) []string {

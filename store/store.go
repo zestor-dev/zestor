@@ -29,6 +29,9 @@ var (
 	// view is incomplete and must be rebuilt by re-listing and re-watching.
 	ErrDecode = errors.New("watch decode: stored value could not be decoded, re-list required")
 
+	// ErrTxDone means a Tx was used after its Update returned.
+	ErrTxDone = errors.New("transaction finished")
+
 	// ErrPageLimit means a page was requested with a limit below 1.
 	ErrPageLimit = errors.New("page limit must be positive")
 )
@@ -241,6 +244,37 @@ type Pager[T any] interface {
 type KeyValue[T any] struct {
 	Key   string
 	Value T
+}
+
+// Updater runs several reads and writes, on any keys and kinds, as one step.
+// It is optional, like Pager: Store does not include it.
+type Updater[T any] interface {
+	// Update calls fn once and commits what it wrote. If fn returns an error or
+	// panics, nothing is written, no event is sent, and the error is returned as
+	// is. ctx is also checked before the commit.
+	//
+	// No other write runs between fn's reads and the commit, and readers see
+	// all of the writes or none. Other writers wait while fn runs, so keep it
+	// short. fn must use only tx: calling the store itself can deadlock.
+	//
+	// Watchers get one event per key that changed overall, after the commit, in
+	// the order the keys were first written. A key that ends as it started
+	// sends nothing. A large Update can overflow a watcher, as SetMany can.
+	Update(ctx context.Context, fn func(tx Tx[T]) error) error
+}
+
+// Tx is the store as seen inside Update, including the writes made so far.
+// Its methods follow the same rules as those of Store: names, validation,
+// CompareFn, and leaving returned values unmodified. An error from Set leaves
+// the key as it was; return it from fn to abandon the Update.
+//
+// A Tx is not safe for concurrent use. After Update returns, every method
+// fails with ErrTxDone.
+type Tx[T any] interface {
+	Get(kind, key string) (val T, ok bool, err error)
+	List(kind string, filter ...FilterFunc[T]) (map[string]T, error)
+	Set(kind, key string, value T) (SetResult, error)
+	Delete(kind, key string) (existed bool, prev T, err error)
 }
 
 // FilterFunc decides whether List keeps one entry. It must not call back into

@@ -100,6 +100,52 @@ type Pager[T any] interface {
 }
 ```
 
+### Updater[T any]
+
+Optional. Runs several reads and writes, on any keys and kinds, as one step. `Store` does not include it. `gomap` implements it.
+
+```go
+type Updater[T any] interface {
+    Update(ctx context.Context, fn func(tx Tx[T]) error) error
+}
+
+type Tx[T any] interface {
+    Get(kind, key string) (val T, ok bool, err error)
+    List(kind string, filter ...FilterFunc[T]) (map[string]T, error)
+    Set(kind, key string, value T) (SetResult, error)
+    Delete(kind, key string) (existed bool, prev T, err error)
+}
+```
+
+For example, move a user to another kind:
+
+```go
+u, ok := s.(store.Updater[User])
+if !ok {
+    return errors.New("this store does not support Update")
+}
+err := u.Update(ctx, func(tx store.Tx[User]) error {
+    existed, user, err := tx.Delete("users", "alice")
+    if err != nil {
+        return err
+    }
+    if !existed {
+        return errors.New("no such user")
+    }
+    _, err = tx.Set("archive", "alice", user)
+    return err
+})
+```
+
+- If `fn` returns an error or panics, nothing is written and no event is sent. `Update` returns the error as is.
+- No other write runs between the reads in `fn` and the commit. Readers see all of the writes or none.
+- `tx` sees its own writes. Names, validation, and `CompareFn` work as they do for `Set`, and values must not be modified, as with `SetFn`.
+- `fn` runs once, while other writers wait. Keep it short, and use only `tx` inside it: calling the store can deadlock.
+- Watchers get one event per key that changed overall, after the commit. A key that is created and then deleted, or set back to its old value, sends nothing.
+- `tx` is not safe for concurrent use, and fails with `ErrTxDone` after `Update` returns.
+
+For one key, `Set` and `SetFn` are faster.
+
 ---
 
 ## Types
