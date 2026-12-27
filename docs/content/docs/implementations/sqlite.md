@@ -97,6 +97,13 @@ Without a `CompareFn`, a write is unchanged when its encoding is byte-for-byte
 equal to what is stored. With one, the stored value is decoded and `CompareFn`
 decides, which costs a decode per write to an existing key.
 
+### Several Keys at Once
+
+The store implements [`store.Updater`](/docs/api/store/). `Update` runs in one
+SQLite transaction while other writers in this process wait. If another process
+writes to the file after the callback's first read, `Update` fails with a
+"database is locked" error, writes nothing, and can be tried again.
+
 ### DSN Examples
 
 | DSN | Description |
@@ -225,7 +232,7 @@ s.Set(ctx, "config", "app", Config{Debug: true})
 
 1. **Keep WAL enabled**: Default setting
 2. **Set busy timeout**: Prevents lock errors
-3. **Batch writes**: Use `SetMany` for bulk operations
+3. **Batch writes**: Use `SetMany` for bulk operations, or `Update` when they span kinds or include deletes
 
 ## Limitations
 
@@ -234,7 +241,6 @@ s.Set(ctx, "config", "app", Config{Debug: true})
 | Single writer | Only one write at a time (WAL helps) |
 | In-process watch | No cross-process notifications |
 | File-based | Can't share across network easily |
-| No validation hooks | Unlike gomap, no per-kind validation |
 
 ## Use Cases
 

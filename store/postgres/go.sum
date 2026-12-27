@@ -18,8 +18,8 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
-github.com/zestor-dev/zestor v0.0.8-0.20261226224913-a1aa7084d90a h1:T1S3Jh9CCY2cLMh+sm8f/vXtDfofndgfeggfygphGHk=
-github.com/zestor-dev/zestor v0.0.8-0.20261226224913-a1aa7084d90a/go.mod h1:JX9pc95VZj4rg1012U8OjhKA0bq6kljpjLW1pi05OBw=
+github.com/zestor-dev/zestor v0.0.8-0.20261227013112-368698a1c2a3 h1:CitmUGXQaLAqJ744xw7S4mkn4nKCf0W21yN8TrZUTNw=
+github.com/zestor-dev/zestor v0.0.8-0.20261227013112-368698a1c2a3/go.mod h1:JX9pc95VZj4rg1012U8OjhKA0bq6kljpjLW1pi05OBw=
 github.com/zestor-dev/zestor/codec v0.0.7 h1:+KXo1d0J5wfmflT1SHSrGqEr2BF45xsL4/6zVOZb5a0=
 github.com/zestor-dev/zestor/codec v0.0.7/go.mod h1:/KDR5YdH2ULY45bUNlmoXRJ/LHLBvhO6M3Smsj3fvJ0=
 go.yaml.in/yaml/v2 v2.4.5 h1:a5nxWvYi94DRl6QSLlTbLpVmutgx2qg8EVjnJtuFpwI=

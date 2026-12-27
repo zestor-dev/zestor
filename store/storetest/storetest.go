@@ -1707,12 +1707,12 @@ func testUpdateIsAtomic(t *testing.T, cfg Config) {
 }
 
 func testUpdateNetEvents(t *testing.T, cfg Config) {
-	s := newStore(t, cfg)
+	s, read := openPair(t, cfg)
 	u := updater(t, s)
 	for _, k := range []string{"same", "gone", "back", "upd"} {
 		mustSet(t, s, "k", k, Value{Name: k, N: 1})
 	}
-	ch := watchCtx(t, cfg, s, "k")
+	ch := watchCtx(t, cfg, read, "k")
 	err := u.Update(context.Background(), func(tx store.Tx[Value]) error {
 		set := func(k string, n int) {
 			if _, err := tx.Set("k", k, Value{Name: k, N: n}); err != nil {
@@ -1754,12 +1754,13 @@ func testUpdateNetEvents(t *testing.T, cfg Config) {
 }
 
 func testUpdateSerializes(t *testing.T, cfg Config) {
-	s := newStore(t, cfg)
-	u := updater(t, s)
+	s, other := openPair(t, cfg)
+	us := []store.Updater[Value]{updater(t, s), updater(t, other)}
 	ctx := context.Background()
 	var created atomic.Int64
 	var wg sync.WaitGroup
-	for range 8 {
+	for w := range 8 {
+		u := us[w%2]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

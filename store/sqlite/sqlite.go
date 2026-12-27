@@ -54,6 +54,14 @@ CREATE INDEX IF NOT EXISTS idx_kv_kind ON zestor_kv(kind);
 	allPageAfterQuery = `SELECT kind, key, value FROM zestor_kv WHERE (kind, key) > (?, ?) ORDER BY kind COLLATE BINARY, key COLLATE BINARY LIMIT ?;`
 	setQuery          = `INSERT INTO zestor_kv(kind,key,value) VALUES(?,?,?) ON CONFLICT(kind,key) DO NOTHING;`
 
+	deleteQuery = `DELETE FROM zestor_kv WHERE kind=? AND key=?;`
+	// upsertQuery writes a row the caller already knows is new or changed.
+	upsertQuery = `
+INSERT INTO zestor_kv(kind,key,value) VALUES(?,?,?)
+ON CONFLICT(kind,key) DO UPDATE SET
+  value      = excluded.value,
+  version    = zestor_kv.version + 1,
+  updated_at = STRFTIME('%Y-%m-%dT%H:%M:%fZ','now');`
 	updateQuery = `
 UPDATE zestor_kv
 SET value=?, version=version+1, updated_at=STRFTIME('%Y-%m-%dT%H:%M:%fZ','now')
@@ -552,13 +560,7 @@ func (s *sqLiteStore[T]) SetMany(ctx context.Context, kind string, values map[st
 		return err
 	}
 
-	stmtIns, err := tx.PrepareContext(ctx, `
-INSERT INTO zestor_kv(kind,key,value) VALUES(?,?,?)
-ON CONFLICT(kind,key) DO UPDATE SET
-  value      = excluded.value,
-  version    = zestor_kv.version + 1,
-  updated_at = STRFTIME('%Y-%m-%dT%H:%M:%fZ','now');
-`)
+	stmtIns, err := tx.PrepareContext(ctx, upsertQuery)
 	if err != nil {
 		return err
 	}
@@ -675,7 +677,7 @@ func (s *sqLiteStore[T]) Delete(ctx context.Context, kind, key string) (bool, T,
 		return false, zero, err
 	}
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM zestor_kv WHERE kind=? AND key=?;`, kind, key); err != nil {
+	if _, err := tx.ExecContext(ctx, deleteQuery, kind, key); err != nil {
 		return false, zero, err
 	}
 	if err := tx.Commit(); err != nil {

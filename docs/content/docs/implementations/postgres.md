@@ -122,6 +122,7 @@ Same as SQLite: pass any `codec.Codec` ([Codecs](/docs/concepts/codec/) — JSON
 |-------|--------|
 | Outbox growth | Set `OutboxRetention`, or delete aged rows yourself |
 | Write concurrency | Writes to one namespace are serialised (a transaction-level advisory lock, across all processes) so that watchers see every committed write in order. Reads are unaffected; use separate namespaces to scale independent write traffic. A `SetFn` transform runs while that lock is held, so keep it short |
+| `Update` | The callback holds the same lock, and `Timeout` covers the whole call, callback included. Each key it uses costs a round trip unless `tx.List` read the kind first |
 | `SetFn` | Requires existing key (`ErrKeyNotFound` otherwise), like `sqlite` / `gomap` |
 | Validation / compare hooks | `NewWithStoreOptions`, same as `sqlite` and `gomap` |
 
