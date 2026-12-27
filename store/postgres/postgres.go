@@ -255,20 +255,23 @@ DELETE FROM zestor_outbox
 		return err
 	}
 
+	// Copied first: a cursor's lock can be held through a slow Watch, and
+	// waiting for it with cursorsMu held would stall every other kind.
 	s.cursorsMu.Lock()
+	cursors := maps.Clone(s.cursors)
+	s.cursorsMu.Unlock()
 	type consumed struct {
 		kind string
 		id   int64
 	}
 	var ahead []consumed
-	for kind, c := range s.cursors {
+	for kind, c := range cursors {
 		c.mu.Lock()
 		if c.seen && c.lastID > s.startID {
 			ahead = append(ahead, consumed{kind, c.lastID})
 		}
 		c.mu.Unlock()
 	}
-	s.cursorsMu.Unlock()
 
 	for _, c := range ahead {
 		if _, err := s.pool.Exec(ctx, `
@@ -904,16 +907,8 @@ func (s *storePG[T]) Set(ctx context.Context, kind, key string, value T) (store.
 	if err != nil {
 		return store.SetUnchanged, err
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return store.SetUnchanged, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if err := s.lockOutbox(ctx, tx); err != nil {
-		return store.SetUnchanged, err
-	}
 	if s.compareFn != nil {
-		return s.setCompared(ctx, tx, kind, key, value, enc)
+		return s.setCompared(ctx, kind, key, value, enc)
 	}
 
 	// One statement, so a delete cannot remove the row between the insert and
@@ -922,32 +917,15 @@ func (s *storePG[T]) Set(ctx context.Context, kind, key string, value T) (store.
 	// already equal, and version starts at 1, so etype = 'create' means the
 	// key was inserted rather than updated.
 	var created bool
-	err = tx.QueryRow(ctx, `
-WITH upsert AS (
-    INSERT INTO zestor_kv(ns_id, kind, key, value)
-    VALUES ($1, $2, $3, $4)
-    ON CONFLICT (ns_id, kind, key) DO UPDATE
-        SET value = EXCLUDED.value,
-            version = zestor_kv.version + 1,
-            updated_at = now()
-        WHERE zestor_kv.value IS DISTINCT FROM EXCLUDED.value
-    RETURNING kind, key, value, (version = 1) AS created
-)
-INSERT INTO zestor_outbox(ns_id, kind, key, etype, value)
-SELECT $1, kind, key, CASE WHEN created THEN 'create' ELSE 'update' END, value
-FROM upsert
-RETURNING (etype = 'create')
-`, s.ns, kind, key, enc).Scan(&created)
+	err = s.writeBatch(ctx, func(b *pgx.Batch) {
+		b.Queue(setStmt, s.ns, kind, key, enc).QueryRow(func(row pgx.Row) error {
+			return row.Scan(&created)
+		})
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		if err := tx.Commit(ctx); err != nil {
-			return store.SetUnchanged, err
-		}
 		return store.SetUnchanged, nil
 	}
 	if err != nil {
-		return store.SetUnchanged, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return store.SetUnchanged, err
 	}
 	if created {
@@ -958,9 +936,15 @@ RETURNING (etype = 'create')
 
 // setCompared applies CompareFn. Byte equality is the wrong test here: a value
 // can compare equal with different bytes, and that must not be written.
-func (s *storePG[T]) setCompared(ctx context.Context, tx pgx.Tx, kind, key string, value T, enc []byte) (store.SetResult, error) {
+func (s *storePG[T]) setCompared(ctx context.Context, kind, key string, value T, enc []byte) (store.SetResult, error) {
+	tx, err := s.beginWrite(ctx)
+	if err != nil {
+		return store.SetUnchanged, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var cur []byte
-	err := tx.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 SELECT value FROM zestor_kv
  WHERE ns_id=$1 AND kind=$2 AND key=$3 FOR UPDATE`,
 		s.ns, kind, key).Scan(&cur)
@@ -1014,14 +998,11 @@ func (s *storePG[T]) SetFn(ctx context.Context, kind, key string, fn func(v T) (
 	}
 	defer cancel()
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.beginWrite(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := s.lockOutbox(ctx, tx); err != nil {
-		return false, err
-	}
 
 	var curBytes []byte
 	var cur T
@@ -1077,10 +1058,9 @@ func (s *storePG[T]) SetFn(ctx context.Context, kind, key string, fn func(v T) (
 	return true, nil
 }
 
-// setManyStmt upserts one key and, only when the stored bytes change, appends
-// the matching outbox row. Version starts at 1, so a returned version of 1 is
-// a create. Unchanged keys are not sent here: the caller compares first.
-const setManyStmt = `
+// setStmt upserts one key and, only when the stored bytes change, appends the
+// matching outbox row and returns whether the key was created.
+const setStmt = `
 WITH upsert AS (
     INSERT INTO zestor_kv(ns_id, kind, key, value)
     VALUES ($1, $2, $3, $4)
@@ -1093,11 +1073,12 @@ WITH upsert AS (
 )
 INSERT INTO zestor_outbox(ns_id, kind, key, etype, value)
 SELECT $1, kind, key, CASE WHEN created THEN 'create' ELSE 'update' END, value
-FROM upsert`
+FROM upsert
+RETURNING (etype = 'create')`
 
-// setManyForceStmt is setManyStmt without the byte guard. CompareFn has already
+// setForceStmt is setStmt without the byte guard. The caller has already
 // decided the value changed, which can be true even when the bytes match.
-const setManyForceStmt = `
+const setForceStmt = `
 WITH upsert AS (
     INSERT INTO zestor_kv(ns_id, kind, key, value)
     VALUES ($1, $2, $3, $4)
@@ -1110,6 +1091,50 @@ WITH upsert AS (
 INSERT INTO zestor_outbox(ns_id, kind, key, etype, value)
 SELECT $1, kind, key, CASE WHEN created THEN 'create' ELSE 'update' END, value
 FROM upsert`
+
+// setManyStmt is setStmt for many keys of one kind. $5 writes a key even if
+// its bytes match. The join leaves out unchanged keys, which ON CONFLICT would
+// otherwise still lock, one row write each. The outbox ids, and so the events,
+// follow the byte order of the keys.
+const setManyStmt = `
+WITH changed AS (
+    SELECT i.key, i.value
+      FROM unnest($3::text[], $4::bytea[]) AS i(key, value)
+      LEFT JOIN zestor_kv kv ON kv.ns_id = $1 AND kv.kind = $2 AND kv.key = i.key
+     WHERE $5::bool OR kv.value IS DISTINCT FROM i.value
+), upsert AS (
+    INSERT INTO zestor_kv(ns_id, kind, key, value)
+    SELECT $1, $2, key, value FROM changed
+    ON CONFLICT (ns_id, kind, key) DO UPDATE
+        SET value = EXCLUDED.value,
+            version = zestor_kv.version + 1,
+            updated_at = now()
+    RETURNING key, value, (version = 1) AS created
+)
+INSERT INTO zestor_outbox(ns_id, kind, key, etype, value)
+SELECT $1, $2, key, CASE WHEN created THEN 'create' ELSE 'update' END, value
+  FROM upsert
+ ORDER BY key COLLATE "C"`
+
+// A setManyStmt carries at most this many keys and about this many bytes.
+// PostgreSQL limits one array to 1 GB.
+const (
+	setManyKeys  = 1000
+	setManyBytes = 16 << 20
+)
+
+// queueSetMany queues the statements that write keys, which must be sorted.
+func (s *storePG[T]) queueSetMany(b *pgx.Batch, kind string, keys []string, encs [][]byte, force bool) {
+	for len(keys) > 0 {
+		n, size := 0, 0
+		for n < len(keys) && n < setManyKeys && (n == 0 || size+len(encs[n]) <= setManyBytes) {
+			size += len(encs[n])
+			n++
+		}
+		b.Queue(setManyStmt, s.ns, kind, keys[:n], encs[:n], force)
+		keys, encs = keys[n:], encs[n:]
+	}
+}
 
 func (s *storePG[T]) SetMany(ctx context.Context, kind string, values map[string]T) error {
 	ctx, cancel, err := s.guardKind(ctx, kind)
@@ -1133,31 +1158,33 @@ func (s *storePG[T]) SetMany(ctx context.Context, kind string, values map[string
 		}
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	encs := make([][]byte, len(keys))
+	for i, k := range keys {
+		if encs[i], err = s.codec.Marshal(values[k]); err != nil {
+			return err
+		}
+	}
+	if s.compareFn == nil {
+		return s.writeBatch(ctx, func(b *pgx.Batch) {
+			s.queueSetMany(b, kind, keys, encs, false)
+		})
+	}
+
+	tx, err := s.beginWrite(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := s.lockOutbox(ctx, tx); err != nil {
-		return err
-	}
 
 	// Only the keys being written. A 3-key write must not read the whole kind.
 	existing, err := s.existingValues(ctx, tx, kind, keys)
 	if err != nil {
 		return err
 	}
-
-	// Key order, so the outbox and the event stream stay deterministic.
-	// One statement per real change, sent together.
-	batch := &pgx.Batch{}
-	for _, k := range keys {
-		b, err := s.codec.Marshal(values[k])
-		if err != nil {
-			return err
-		}
+	n := 0
+	for i, k := range keys {
 		if prev, existed := existing[k]; existed {
-			same, err := s.unchanged(prev, b, values[k])
+			same, err := s.unchanged(prev, encs[i], values[k])
 			if err != nil {
 				return err
 			}
@@ -1165,28 +1192,15 @@ func (s *storePG[T]) SetMany(ctx context.Context, kind string, values map[string
 				continue
 			}
 		}
-		stmt := setManyStmt
-		if s.compareFn != nil {
-			stmt = setManyForceStmt
+		keys[n], encs[n] = k, encs[i]
+		n++
+	}
+	if n > 0 {
+		batch := &pgx.Batch{}
+		s.queueSetMany(batch, kind, keys[:n], encs[:n], true)
+		if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+			return err
 		}
-		batch.Queue(stmt, s.ns, kind, k, b)
-	}
-	if batch.Len() == 0 {
-		return tx.Commit(ctx)
-	}
-	results := tx.SendBatch(ctx, batch)
-	var batchErr error
-	for range batch.Len() {
-		if _, err := results.Exec(); err != nil {
-			batchErr = err
-			break
-		}
-	}
-	if err := results.Close(); batchErr == nil {
-		batchErr = err
-	}
-	if batchErr != nil {
-		return batchErr
 	}
 	return tx.Commit(ctx)
 }
@@ -1211,14 +1225,11 @@ func (s *storePG[T]) Delete(ctx context.Context, kind, key string) (bool, T, err
 	}
 	defer cancel()
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.beginWrite(ctx)
 	if err != nil {
 		return false, zero, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := s.lockOutbox(ctx, tx); err != nil {
-		return false, zero, err
-	}
 
 	// One statement, so a row removed after we have seen it cannot be reported
 	// as deleted here. RETURNING is empty when nothing was deleted, and the
@@ -1247,19 +1258,38 @@ func (s *storePG[T]) Delete(ctx context.Context, kind, key string) (bool, T, err
 // spaces separate, so this cannot collide with an application's bigint locks.
 const outboxLockClass int32 = 0x7a657374 // "zest"
 
-// lockOutbox serialises the write transactions of one namespace, across every
-// process sharing the database. Outbox ids come from a sequence, which hands
-// them out at INSERT time rather than at commit; without this lock a
-// transaction holding a lower id can commit after the drain has already moved
-// its cursor past a higher one, and its event is never delivered. The lock is
-// released only after the commit is visible, so ids become visible in order.
+// lockOutbox returns the statement that serialises the write transactions of
+// one namespace, across every process sharing the database. Outbox ids come
+// from a sequence, which hands them out at INSERT time rather than at commit;
+// without this lock a transaction holding a lower id can commit after the drain
+// has already moved its cursor past a higher one, and its event is never
+// delivered. The lock is released only after the commit is visible, so ids
+// become visible in order.
 //
 // It must be the first statement of every write transaction. Taking it after a
 // row lock would let two writers each hold what the other is waiting for.
-func (s *storePG[T]) lockOutbox(ctx context.Context, tx pgx.Tx) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`,
-		outboxLockClass, int32(s.ns^(s.ns>>32)))
-	return err
+//
+// The arguments are integers, so they are safe to print into the statement.
+// That lets beginWrite send it together with BEGIN.
+func (s *storePG[T]) lockOutbox() string {
+	return fmt.Sprintf(`SELECT pg_advisory_xact_lock(%d, %d)`, outboxLockClass, int32(s.ns^(s.ns>>32)))
+}
+
+// beginWrite starts a transaction that holds the namespace's write lock, in
+// one round trip. Other writers wait for every round trip made while it is held.
+func (s *storePG[T]) beginWrite(ctx context.Context) (pgx.Tx, error) {
+	return s.pool.BeginTx(ctx, pgx.TxOptions{BeginQuery: "BEGIN; " + s.lockOutbox()})
+}
+
+// writeBatch runs the statements queued by fill as one transaction, under the
+// namespace's write lock, in one round trip. PostgreSQL runs a pipeline
+// without an explicit BEGIN as a single transaction, and commits it at the end
+// unless a statement failed.
+func (s *storePG[T]) writeBatch(ctx context.Context, fill func(b *pgx.Batch)) error {
+	b := &pgx.Batch{}
+	b.Queue(s.lockOutbox())
+	fill(b)
+	return s.pool.SendBatch(ctx, b).Close()
 }
 
 func (s *storePG[T]) appendOutbox(ctx context.Context, tx pgx.Tx, kind, key string, etype store.EventType, value []byte) error {
@@ -1627,10 +1657,7 @@ func (s *storePG[T]) launchDrain(ctx context.Context, kind string) {
 				more, err := s.drainBatchLocked(ctx, s.pool, c, kind)
 				c.mu.Unlock()
 				if err != nil {
-					select {
-					case <-ctx.Done():
-					case <-time.After(200 * time.Millisecond):
-					}
+					sleep(ctx, 200*time.Millisecond)
 					continue
 				}
 				if !more {
@@ -1654,6 +1681,14 @@ func (s *storePG[T]) launchDrain(ctx context.Context, kind string) {
 	}()
 }
 
+// sleep waits for d or until ctx is done, so that Close does not wait for it.
+func sleep(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
 func (s *storePG[T]) listenLoop(ctx context.Context) {
 	backoff := 200 * time.Millisecond
 	for ctx.Err() == nil {
@@ -1669,7 +1704,7 @@ func (s *storePG[T]) listenLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			time.Sleep(backoff)
+			sleep(ctx, backoff)
 			backoff = min(backoff*2, 5*time.Second)
 			continue
 		}
@@ -1683,7 +1718,7 @@ func (s *storePG[T]) listenLoop(ctx context.Context) {
 		if err == nil || ctx.Err() != nil {
 			return
 		}
-		time.Sleep(backoff)
+		sleep(ctx, backoff)
 		backoff = min(backoff*2, 5*time.Second)
 	}
 }
@@ -1773,9 +1808,10 @@ func (s *storePG[T]) Close() error {
 	if s.listenCancel != nil {
 		s.listenCancel()
 	}
-	s.listenWG.Wait()
 	// In-flight calls finish against an open pool and return their real result.
+	// Watch starts a drain, so they are waited for before the drains are.
 	s.inflight.Wait()
+	s.listenWG.Wait()
 	s.hub.Close()
 	s.pool.Close()
 	return nil

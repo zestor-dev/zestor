@@ -100,9 +100,16 @@ decides, which costs a decode per write to an existing key.
 ### Several Keys at Once
 
 The store implements [`store.Updater`](/docs/api/store/). `Update` runs in one
-SQLite transaction while other writers in this process wait. If another process
-writes to the file after the callback's first read, `Update` fails with a
-"database is locked" error, writes nothing, and can be tried again.
+SQLite transaction. Other writers wait until it is done, in this process and in
+others that have the file open.
+
+### Several Processes on One File
+
+Every write takes SQLite's write lock before it reads anything. A writer in
+another process waits for the lock up to `BusyTimeout`, then fails with a
+"database is locked" error and writes nothing. Without a `BusyTimeout` it fails
+at once, so set one if more than one process writes. `Watch` reports only the
+writes made through the same store.
 
 ### DSN Examples
 

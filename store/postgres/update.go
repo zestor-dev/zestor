@@ -73,14 +73,11 @@ func (s *storePG[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) error) 
 		return err
 	}
 	defer cancel()
-	ptx, err := s.pool.Begin(ctx)
+	ptx, err := s.beginWrite(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = ptx.Rollback(ctx) }()
-	if err := s.lockOutbox(ctx, ptx); err != nil {
-		return err
-	}
 	tx := txn.New[T](txBackend[T]{ctx, s, ptx})
 	defer tx.End()
 	if err := fn(tx); err != nil {
@@ -99,7 +96,7 @@ func (s *storePG[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) error) 
 			if c.Type == store.EventTypeDelete {
 				batch.Queue(deleteStmt, s.ns, c.Kind, c.Key, string(store.EventTypeDelete))
 			} else {
-				batch.Queue(setManyForceStmt, s.ns, c.Kind, c.Key, c.Entry.Raw)
+				batch.Queue(setForceStmt, s.ns, c.Kind, c.Key, c.Entry.Raw)
 			}
 		}
 		if err := ptx.SendBatch(ctx, batch).Close(); err != nil {

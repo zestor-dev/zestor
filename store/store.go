@@ -36,9 +36,13 @@ var (
 	ErrPageLimit = errors.New("page limit must be positive")
 )
 
-// Limits on names, in bytes. Every backend applies them, so a name accepted by
-// one is accepted by all. PostgreSQL sets the bound: an index entry, which
-// holds the kind and the key together, cannot exceed about 2700 bytes.
+// Limits on names, in bytes. Every backend applies them. PostgreSQL sets the
+// bound: an index entry, which holds the kind and the key together, cannot
+// exceed about 2700 bytes.
+//
+// To be accepted by every backend, a name must also be valid UTF-8 without NUL
+// bytes. gomap and sqlite take any bytes, postgres takes neither of those, and
+// remote does not take invalid UTF-8.
 const (
 	MaxKindLen = 1024
 	MaxKeyLen  = 1024

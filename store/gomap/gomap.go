@@ -16,9 +16,10 @@ import (
 )
 
 type memStore[T any] struct {
-	// writeMu is held by every write, and by Update while its callback runs.
-	// mu is taken after it, and only to change the maps, so reads continue
-	// during a long Update. A writer may read the maps without mu.
+	// writeMu is held by every write, including while the caller's functions
+	// (SetFn, Update, validation, comparison) run, and by Close. mu is taken
+	// after it, and only to change the maps, so reads continue during a slow
+	// write. Whoever holds writeMu may read the maps and closed without mu.
 	writeMu sync.Mutex
 	mu      sync.RWMutex
 	// kind -> (key -> obj)
@@ -221,8 +222,6 @@ func (s *memStore[T]) Set(ctx context.Context, kind, key string, value T) (store
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
 		return store.SetUnchanged, store.ErrClosed
 	}
@@ -232,12 +231,14 @@ func (s *memStore[T]) Set(ctx context.Context, kind, key string, value T) (store
 			return store.SetUnchanged, err
 		}
 	}
-	s.ensureKind(kind)
-
 	prev, existed := s.kinds[kind][key]
 	if existed && s.compareFn(prev, value) {
 		return store.SetUnchanged, nil
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureKind(kind)
 	s.kinds[kind][key] = value
 	if !existed {
 		s.indexInsert(kind, key)
@@ -271,8 +272,6 @@ func (s *memStore[T]) SetMany(ctx context.Context, kind string, values map[strin
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
 		return store.ErrClosed
 	}
@@ -288,7 +287,6 @@ func (s *memStore[T]) SetMany(ctx context.Context, kind string, values map[strin
 			}
 		}
 	}
-	s.ensureKind(kind)
 
 	// Compare every key before writing any of them. A panicking CompareFn
 	// would otherwise leave new keys in the map and out of the page index.
@@ -308,6 +306,13 @@ func (s *memStore[T]) SetMany(ctx context.Context, kind string, values map[strin
 		changes = append(changes, pending{key: k, value: v, existed: existed})
 	}
 
+	if len(changes) == 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureKind(kind)
 	// Apply in key order so the event stream is deterministic across runs.
 	evs := make([]*store.Event[T], 0, len(changes))
 	var created []string
@@ -343,8 +348,6 @@ func (s *memStore[T]) Delete(ctx context.Context, kind, key string) (bool, T, er
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
 		return false, zero, store.ErrClosed
 	}
@@ -353,6 +356,8 @@ func (s *memStore[T]) Delete(ctx context.Context, kind, key string) (bool, T, er
 	if !existed {
 		return false, zero, nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	delete(s.kinds[kind], key)
 	s.indexDelete(kind, key)
 	s.dropEmptyKind(kind)
@@ -370,8 +375,6 @@ func (s *memStore[T]) SetFn(ctx context.Context, kind, key string, fn func(v T) 
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
 		return false, store.ErrClosed
 	}
@@ -395,6 +398,8 @@ func (s *memStore[T]) SetFn(ctx context.Context, kind, key string, fn func(v T) 
 	if s.compareFn(prev, value) {
 		return false, nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.kinds[kind][key] = value
 
 	s.hub.Publish(kind, &store.Event[T]{
@@ -445,6 +450,9 @@ func (s *memStore[T]) Watch(ctx context.Context, kind string, opts ...store.Watc
 }
 
 func (s *memStore[T]) Close() error {
+	// Waits for a write already under way, as Store.Close promises.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()

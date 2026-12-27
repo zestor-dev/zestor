@@ -46,10 +46,7 @@ func (s *memStore[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) error)
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	s.mu.RLock()
-	closed := s.closed
-	s.mu.RUnlock()
-	if closed {
+	if s.closed {
 		return store.ErrClosed
 	}
 	tx := txn.New[T](txBackend[T]{s})
@@ -67,9 +64,6 @@ func (s *memStore[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) error)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return store.ErrClosed
-	}
 	created, deleted := map[string][]string{}, map[string][]string{}
 	for _, c := range changes {
 		switch c.Type {

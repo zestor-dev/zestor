@@ -110,9 +110,9 @@ protocol (binary and JSON) and over gRPC.
 | Option | Applies to | Purpose |
 |---|---|---|
 | `WithErrors(errs...)` | both | Errors that keep their identity across the network |
-| `WithHTTPClient(c)` | client | HTTP client; gRPC needs one that speaks HTTP/2 |
+| `WithHTTPClient(c)` | client | HTTP client; gRPC needs one that speaks HTTP/2. The default keeps up to 64 idle connections, so concurrent calls reuse them |
 | `WithClientOptions(opts...)` | client | Connect client options, e.g. `connect.WithGRPC()` or an interceptor that adds credentials |
-| `WithHandlerOptions(opts...)` | handler | Connect handler options, e.g. an interceptor that checks credentials |
+| `WithHandlerOptions(opts...)` | handler | Connect handler options, e.g. an interceptor that checks credentials. Messages under 1 KB are not compressed; `connect.WithCompressMinBytes` changes that |
 | `WithMaxPageSize(n)` | handler | Largest positive `page_size` accepted; default `DefaultMaxPageSize` |
 
 There is no built-in authentication. Use TLS, and an interceptor or HTTP

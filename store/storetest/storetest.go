@@ -146,6 +146,7 @@ func Run(t *testing.T, cfg Config) {
 		{"CloseClosesWatchers", testCloseClosesWatchers},
 		{"CloseRejectsOperations", testCloseRejectsOperations},
 		{"CloseIsIdempotent", testCloseIsIdempotent},
+		{"CloseWaitsForWrite", testCloseWaitsForWrite},
 		{"CloseDeliversErrClosed", testCloseDeliversErrClosed},
 		{"CloseRacesWithOperations", testCloseRacesWithOperations},
 
@@ -1358,6 +1359,69 @@ func testCloseRacesWithOperations(t *testing.T, cfg Config) {
 	case err := <-errs:
 		t.Errorf("operation racing Close returned %v, want success or ErrClosed", err)
 	default:
+	}
+}
+
+// A write that has started when Close is called runs to completion, however long
+// the caller's function takes.
+func testCloseWaitsForWrite(t *testing.T, cfg Config) {
+	writes := map[string]func(s store.Store[Value], inside func()) error{
+		"SetFn": func(s store.Store[Value], inside func()) error {
+			changed, err := s.SetFn(context.Background(), "k", "a", func(v Value) (Value, error) {
+				inside()
+				v.N++
+				return v, nil
+			})
+			if err == nil && !changed {
+				err = errors.New("nothing changed")
+			}
+			return err
+		},
+		"Update": func(s store.Store[Value], inside func()) error {
+			return s.(store.Updater[Value]).Update(context.Background(), func(tx store.Tx[Value]) error {
+				inside()
+				_, err := tx.Set("k", "a", Value{N: 2})
+				return err
+			})
+		},
+	}
+	for name, write := range writes {
+		t.Run(name, func(t *testing.T) {
+			s := cfg.New(t)
+			if _, ok := s.(store.Updater[Value]); !ok && name == "Update" {
+				_ = s.Close()
+				t.Skip("no store.Updater")
+			}
+			mustSet(t, s, "k", "a", Value{N: 1})
+
+			started, release := make(chan struct{}), make(chan struct{})
+			wrote, closed := make(chan error, 1), make(chan error, 1)
+			go func() {
+				wrote <- write(s, func() {
+					close(started)
+					<-release
+				})
+			}()
+			<-started
+			go func() { closed <- s.Close() }()
+			select {
+			case err := <-closed:
+				t.Error("Close returned before the write finished")
+				closed <- err
+			case <-time.After(20 * time.Millisecond):
+			}
+			close(release)
+			for what, ch := range map[string]chan error{name: wrote, "Close": closed} {
+				select {
+				case err := <-ch:
+					if err != nil {
+						t.Errorf("%s = %v", what, err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%s did not return", what)
+				}
+			}
+		})
 	}
 }
 

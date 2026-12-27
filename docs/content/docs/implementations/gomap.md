@@ -140,7 +140,7 @@ All operations are protected by `sync.RWMutex`:
 - **Write operations** (Set, Delete, SetFn, SetMany): Use write lock (exclusive)
 - **`Update`**: Other writers wait while its callback runs. Readers wait only for the commit
 
-`List` filters run under the read lock; `SetFn`, validators, and comparators run under the write lock, and an `Update` callback holds up other writers. None of them may call back into the store.
+Reads continue while a writer runs your code: a `SetFn` or `Update` callback, a validator, or a comparator. Other writers wait. `List` filters run under the read lock. None of these functions may call back into the store.
 
 ```go
 // Safe to call from multiple goroutines

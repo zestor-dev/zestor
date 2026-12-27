@@ -11,11 +11,12 @@ import (
 )
 
 // writeMu does not cover another process. A second store on the same file
-// stands in for one: if it writes after fn has read, the Update must fail
-// rather than store something decided on old data.
-func TestUpdateFailsWhenAnotherProcessWrites(t *testing.T) {
+// stands in for one: Update holds SQLite's write lock from before fn's first
+// read, so the other cannot write until it is done. It gives up after its
+// busy timeout, here 20 ms, and succeeds later.
+func TestUpdateKeepsOtherProcessesOut(t *testing.T) {
 	ctx := context.Background()
-	opts := sqlite.Options{DSN: dsn(t), Codec: &codec.JSON{}}
+	opts := sqlite.Options{DSN: dsn(t), Codec: &codec.JSON{}, BusyTimeout: 20 * time.Millisecond}
 	open := func() store.Store[int] {
 		s, err := sqlite.New[int](ctx, opts)
 		if err != nil {
@@ -28,36 +29,27 @@ func TestUpdateFailsWhenAnotherProcessWrites(t *testing.T) {
 	if _, err := a.Set(ctx, "k", "n", 1); err != nil {
 		t.Fatal(err)
 	}
-	conflict := true
-	update := func() error {
-		return a.(store.Updater[int]).Update(ctx, func(tx store.Tx[int]) error {
-			n, _, err := tx.Get("k", "n")
-			if err != nil {
-				return err
-			}
-			if conflict {
-				if _, err := b.Set(ctx, "k", "n", 10); err != nil {
-					t.Error(err)
-				}
-			}
-			_, err = tx.Set("k", "seen", n)
-			return err
-		})
+	err := a.(store.Updater[int]).Update(ctx, func(tx store.Tx[int]) error {
+		if _, err := b.Set(ctx, "k", "n", 10); err == nil {
+			t.Error("another store wrote during the Update")
+		}
+		if n, _, err := b.Get(ctx, "k", "n"); n != 1 || err != nil {
+			t.Errorf("another store read %d, %v during the Update", n, err)
+		}
+		n, _, err := tx.Get("k", "n")
+		if err == nil {
+			_, err = tx.Set("k", "n", n+1)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := update(); err == nil {
-		t.Error("Update succeeded on data another process had changed")
-	} else {
-		t.Logf("conflict reported as: %v", err)
+	if n, _, err := b.Get(ctx, "k", "n"); n != 2 || err != nil {
+		t.Errorf("n = %d, %v; want 2", n, err)
 	}
-	if _, ok, err := a.Get(ctx, "k", "seen"); ok || err != nil {
-		t.Errorf("a failed Update left a write behind (%v, %v)", ok, err)
-	}
-	conflict = false
-	if err := update(); err != nil {
-		t.Fatalf("second try: %v", err)
-	}
-	if n, _, _ := a.Get(ctx, "k", "seen"); n != 10 {
-		t.Errorf("stored %d, want 10", n)
+	if _, err := b.Set(ctx, "k", "n", 10); err != nil {
+		t.Errorf("the other store cannot write after the Update: %v", err)
 	}
 }
 
