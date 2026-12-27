@@ -69,10 +69,9 @@ func testCoalescingMergesPerKey(t *testing.T, cfg Config) {
 	mustSet(t, write, "k", "back", Value{N: 2})
 	mustSet(t, write, "k", "last", Value{N: 1})
 
-	if cfg.NewShared != nil {
-		// Let the other handle receive everything before the first read.
-		time.Sleep(cfg.settleDelay())
-	}
+	// Let the watch receive everything before the first read. Events of a remote
+	// or shared store can still be on their way after the write returned.
+	time.Sleep(cfg.settleDelay())
 	var got []string
 	for {
 		ev := recv(t, cfg, ch)
