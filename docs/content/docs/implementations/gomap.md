@@ -92,6 +92,14 @@ s := gomap.NewMemStore[User](store.StoreOptions[User]{
 })
 ```
 
+If the values are protobuf messages, set `CompareFn` to `codec.ProtoEqual`. The default, `reflect.DeepEqual`, reads internal fields that encoding a message changes. An equal message can then be reported as an update, and comparing a message while it is being encoded is a data race, for example when the store is served with [remote](../remote/).
+
+```go
+s := gomap.NewMemStore[*pb.User](store.StoreOptions[*pb.User]{
+    CompareFn: codec.ProtoEqual[*pb.User],
+})
+```
+
 ## Watch & Subscribe
 
 Real-time notifications for data changes:

@@ -15,7 +15,7 @@ var _ store.Updater[struct{}] = (*sqLiteStore[struct{}])(nil)
 type txBackend[T any] struct {
 	ctx context.Context
 	s   *sqLiteStore[T]
-	tx  *sql.Tx
+	tx  *writeTx
 }
 
 func (b txBackend[T]) Get(kind, key string) (e txn.Entry[T], ok bool, err error) {
@@ -70,11 +70,11 @@ func (s *sqLiteStore[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) err
 	defer s.done()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	stx, err := s.db.BeginTx(ctx, nil)
+	stx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = stx.Rollback() }()
+	defer stx.end()
 	tx := txn.New[T](txBackend[T]{ctx, s, stx})
 	defer tx.End()
 	if err := fn(tx); err != nil {
@@ -102,7 +102,7 @@ func (s *sqLiteStore[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) err
 			return err
 		}
 	}
-	if err := stx.Commit(); err != nil {
+	if err := stx.commit(ctx); err != nil {
 		return err
 	}
 	txn.Events(changes, s.hub.Publish)

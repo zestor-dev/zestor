@@ -105,7 +105,7 @@ s := gomap.NewMemStore[User](store.StoreOptions[User]{
 
 The compare function determines if two values are "equal". When a value is set and the compare function returns `true`, no update event is emitted.
 
-Default: `reflect.DeepEqual`
+Default: `reflect.DeepEqual` on `gomap`, and comparing the encoded bytes on `sqlite` and `postgres`. For protobuf messages on `gomap`, set it to [`codec.ProtoEqual`](/docs/concepts/codec/#protocol-buffers).
 
 ```go
 // Only consider email changes as "real" updates

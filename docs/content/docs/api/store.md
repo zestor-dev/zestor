@@ -48,6 +48,8 @@ type Writer[T any] interface {
 
 `SetFn` must leave its argument and every value reachable from it unchanged. Copy nested slices, maps, and pointers before editing them. A struct assignment copies a slice header and still shares the backing array. On `gomap`, the callback receives the stored value itself, so an in-place edit mutates the store even when the callback returns an error or validation rejects the result.
 
+If the context has ended by the time the `SetFn` callback returns, nothing is written and `SetFn` returns the context's error.
+
 `SetFn`, `ValidateFunc`, and `CompareFunc` run during a write. They must not call back into the store.
 
 `Set` and `SetMany` reject a kind longer than `MaxKindLen` or a key longer than `MaxKeyLen` with `ErrNameTooLong`. Both limits are 1024 bytes, on every backend. They count bytes, so non-ASCII text reaches them in fewer characters. One long key rejects a whole `SetMany`. Reads, `SetFn`, and `Delete` do not check, so an entry stored by an older version can still be read, updated with `SetFn`, and removed.
@@ -245,7 +247,7 @@ type WatchCfg[T any] struct {
 
 ### DefaultCompareFunc
 
-Default comparison using `reflect.DeepEqual`.
+Default comparison using `reflect.DeepEqual`. Do not use it for protobuf messages; use [`codec.ProtoEqual`](/docs/concepts/codec/#protocol-buffers).
 
 ```go
 func DefaultCompareFunc[T any](prev, new T) bool

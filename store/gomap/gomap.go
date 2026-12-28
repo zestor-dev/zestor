@@ -387,6 +387,9 @@ func (s *memStore[T]) SetFn(ctx context.Context, kind, key string, fn func(v T) 
 	// atomic. prev is the stored value: fn must copy nested data before
 	// changing it, and must not call back into the store.
 	value, err := fn(prev)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		return false, err
 	}

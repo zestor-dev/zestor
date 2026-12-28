@@ -107,6 +107,7 @@ func Run(t *testing.T, cfg Config) {
 		{"SetFnMissingKey", testSetFnMissingKey},
 		{"SetFnReportsChanged", testSetFnReportsChanged},
 		{"SetFnPropagatesError", testSetFnPropagatesError},
+		{"SetFnCancelledInside", testSetFnCancelledInside},
 		{"SetManyMergesIntoExisting", testSetManyMergesIntoExisting},
 		{"SetManySuppressesNoOps", testSetManySuppressesNoOps},
 		{"ListAppliesFilters", testListAppliesFilters},
@@ -418,6 +419,35 @@ func testSetFnPropagatesError(t *testing.T, cfg Config) {
 	if got, _, _ := s.Get(ctx, "k", "a"); got.N != 1 {
 		t.Errorf("a failed transform was persisted: N=%d, want 1", got.N)
 	}
+}
+
+// A context that ends while the transform runs stops the write, whether or not
+// the transform changed the value.
+func testSetFnCancelledInside(t *testing.T, cfg Config) {
+	s := newStore(t, cfg)
+	ctx := context.Background()
+	mustSet(t, s, "k", "a", Value{Name: "a", N: 1})
+	ch := watchCtx(t, cfg, s, "k")
+
+	for _, n := range []int{1, 2} {
+		inner, cancel := context.WithCancel(ctx)
+		changed, err := s.SetFn(inner, "k", "a", func(v Value) (Value, error) {
+			cancel()
+			v.N = n
+			return v, nil
+		})
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("SetFn to N=%d cancelled inside the transform returned %v, want context.Canceled", n, err)
+		}
+		if changed {
+			t.Errorf("SetFn to N=%d cancelled inside the transform reported changed=true", n)
+		}
+	}
+	if got, _, err := s.Get(ctx, "k", "a"); err != nil || got.N != 1 {
+		t.Errorf("a cancelled transform was persisted: N=%d, %v, want 1", got.N, err)
+	}
+	expectNoEvent(t, cfg, ch)
 }
 
 func testSetManyMergesIntoExisting(t *testing.T, cfg Config) {

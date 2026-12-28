@@ -12,7 +12,8 @@ import (
 // Marshal is deterministic: equal messages encode to the same bytes, including
 // their map fields. The SQL stores compare encodings to detect an unchanged
 // write. Protobuf does not promise the same bytes across library versions, so
-// use a CompareFn with proto.Equal where that matters.
+// set CompareFn to ProtoEqual where that matters. A gomap store of messages
+// always needs it.
 type Protobuf struct {
 }
 
@@ -30,6 +31,17 @@ func (p *Protobuf) Unmarshal(data []byte, v any) error {
 		return fmt.Errorf("protobuf: value must implement proto.Message")
 	}
 	return proto.Unmarshal(data, msg)
+}
+
+// ProtoEqual reports whether two messages are equal. Use it as the CompareFn of
+// a store of messages:
+//
+//	store.StoreOptions[*pb.User]{CompareFn: codec.ProtoEqual[*pb.User]}
+//
+// It is for stores whose value is the message itself. If a message is a field of
+// a struct, write a CompareFn that calls ProtoEqual for that field.
+func ProtoEqual[T proto.Message](a, b T) bool {
+	return proto.Equal(a, b)
 }
 
 // messageAt returns the protocol message v points at. Stores decode with
