@@ -13,11 +13,12 @@ updates:
       - /tools
     schedule:
       interval: weekly
-    # sqlite and postgres require this repo's own modules at a commit that
+    # The nested modules require this repo's own modules at a commit that
     # `go get` can fetch. Those pins move when we publish, not on a weekly bump.
     ignore:
       - dependency-name: github.com/zestor-dev/zestor
       - dependency-name: github.com/zestor-dev/zestor/codec
+      - dependency-name: github.com/zestor-dev/zestor/remote
     groups:
       gomod-minor-and-patch:
         patterns:

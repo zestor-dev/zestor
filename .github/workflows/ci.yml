@@ -77,6 +77,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: |
+            codec/go.sum
             remote/go.sum
             store/sqlite/go.sum
             store/postgres/go.sum
@@ -88,7 +89,7 @@ jobs:
       # be downloaded.
       - name: Build submodules without the workspace
         run: |
-          for m in remote store/sqlite store/postgres; do
+          for m in codec remote store/sqlite store/postgres; do
             echo "::group::GOWORK=off $m"
             (cd "$m" && GOWORK=off go test -run '^$' ./...) || exit 1
             echo "::endgroup::"
