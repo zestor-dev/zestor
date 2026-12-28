@@ -96,9 +96,12 @@ The store creates (if missing):
 
 - **`zestor_kv`**: `(ns_id, kind, key)` primary key, `value BYTEA`, `version`, `updated_at`
 - **`zestor_outbox`**: append-only rows with `etype` in `create` / `update` / `delete`
+- **`zestor_outbox_pruned`**: the highest deleted outbox `id` per kind, kept by triggers on `zestor_outbox`. A database role that does not own the tables needs `SELECT` on it
 - **Trigger** on `zestor_outbox` → `pg_notify('zestor_events_v2', '<ns_id>|<kind>')`. The payload deliberately omits the key. Kinds and keys are limited to 1024 bytes each, which keeps the payload under PostgreSQL's NOTIFY limit and the index entries under its B-tree limit
 
-Exact DDL is applied inside `New`. Once the tables and the notify trigger exist, opening another store does not rebuild them, so it does not lock writers. Set `OutboxRetention` to delete consumed rows older than that age. Rows this store has not read yet are kept. Another process that is still behind the deleted rows will miss them, so choose an age longer than any consumer's lag.
+Exact DDL is applied inside `New`. Once the tables and the notify trigger exist, opening another store does not rebuild them, so it does not lock writers. Set `OutboxRetention` to delete consumed rows older than that age. Rows this store has not read yet are kept. If another process has not read the deleted rows yet, its watches of that kind end with `ErrWatchOverflow` and must be [rebuilt](/docs/concepts/watching/#no-silent-gaps), so choose an age longer than any consumer's lag. You can also delete old rows yourself, with the same result. Use `DELETE`: a gap left by `TRUNCATE` is not detected.
+
+The first store opened after an upgrade can add tables or triggers, which blocks writers for a moment. Processes still running an older version keep working, but do not detect deleted rows.
 
 ## Watch
 

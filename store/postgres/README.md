@@ -32,11 +32,11 @@ defer s.Close()
 
 ## Behaviour notes
 
-- **Schema**: On `New`, creates `zestor_kv`, `zestor_outbox`, and a trigger that `NOTIFY`s channel `zestor_events_v2` with `<ns_id>|<kind>` after each outbox insert.
+- **Schema**: On `New`, creates `zestor_kv`, `zestor_outbox`, `zestor_outbox_pruned`, triggers that record deleted outbox rows there, and one that `NOTIFY`s channel `zestor_events_v2` with `<ns_id>|<kind>` after each outbox insert.
 - **Watch**: Mutations append to the outbox; the dedicated listener drains rows for the notified kind and publishes to local subscribers (same semantics as other stores for `WatchOption`: buffer size, initial replay, event-type filter).
 - **Multi-tenant**: Use distinct `Namespace` values for isolated keyspaces over the same physical tables.
 - **Tests**: Set `POSTGRES_CONN` to a reachable DSN; if the database is unavailable, tests skip.
 
 ## Operational note
 
-The outbox grows over time; prune old rows in production (retention job or periodic `DELETE` by age) so the table stays bounded.
+The outbox grows over time; prune old rows in production (retention job or periodic `DELETE` by age, not `TRUNCATE`) so the table stays bounded. If a process has not read the deleted rows yet, its watches end with `ErrWatchOverflow` and must be rebuilt.
