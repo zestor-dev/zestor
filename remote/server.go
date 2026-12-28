@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
@@ -239,8 +240,20 @@ func (h *server[T]) CompareAndSet(ctx context.Context, req *connect.Request[stor
 		return nil, err
 	}
 	changed, err := h.store.SetFn(ctx, req.Msg.GetKind(), req.Msg.GetKey(), func(cur T) (T, error) {
-		got, err := roundTrip(h.codec, cur)
+		b, err := h.codec.Marshal(cur)
 		if err != nil {
+			return cur, err
+		}
+		// The same bytes are what the client read, even if the value is not
+		// equal to itself, as with a NaN.
+		if bytes.Equal(b, req.Msg.GetExpected()) {
+			return next, nil
+		}
+		// Comparing the decoded form, not cur, ignores what a value kept in
+		// memory has besides its encoding: a time.Time's monotonic clock, or a
+		// protocol buffer's internal state.
+		var got T
+		if err := unmarshalAs(h.codec, b, &got); err != nil {
 			return cur, err
 		}
 		if !sameValue(got, expected) {

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zestor-dev/zestor/codec"
 	"github.com/zestor-dev/zestor/store"
@@ -251,5 +253,95 @@ func TestOpenErrors(t *testing.T) {
 				t.Errorf("%s (DisableWAL=%v): no error", name, noWAL)
 			}
 		}
+	}
+}
+
+// A write whose context ends part way returns the context's error, wherever it
+// was, and leaves the file unlocked for the next one. No BusyTimeout is set, so
+// that a lock left behind is an error and not a delay.
+func TestWriteCancelledPartWay(t *testing.T) {
+	s := openFault(t, &codec.JSON{}, store.StoreOptions[int]{})
+	many := func(n int) map[string]int {
+		m := map[string]int{}
+		for i := range 20 {
+			m[strings.Repeat("b", i+1)] = n
+		}
+		return m
+	}
+	for name, write := range map[string]func(ctx context.Context, n int) error{
+		"Set":     func(ctx context.Context, n int) error { _, err := s.Set(ctx, "k", "a", n); return err },
+		"SetSame": func(ctx context.Context, n int) error { _, err := s.Set(ctx, "k", "same", 1); return err },
+		"SetFn": func(ctx context.Context, n int) error {
+			_, err := s.SetFn(ctx, "k", "a", func(int) (int, error) { return n, nil })
+			return err
+		},
+		"SetMany": func(ctx context.Context, n int) error { return s.SetMany(ctx, "k", many(n)) },
+		"Delete":  func(ctx context.Context, n int) error { _, _, err := s.Delete(ctx, "k", "b"); return err },
+		"Update": func(ctx context.Context, n int) error {
+			return s.(store.Updater[int]).Update(ctx, func(tx store.Tx[int]) error {
+				for k := range many(n) {
+					if _, err := tx.Set("k", k, n); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := time.Now()
+			if err := write(context.Background(), -1); err != nil {
+				t.Fatal(err)
+			}
+			took := time.Since(start) + time.Microsecond
+			cancelled := 0
+			for n := range 60 {
+				ctx, cancel := context.WithCancel(context.Background())
+				timer := time.AfterFunc(rand.N(took), cancel)
+				err := write(ctx, n)
+				timer.Stop()
+				cancel()
+				if errors.Is(err, context.Canceled) {
+					cancelled++
+				} else if err != nil {
+					t.Fatalf("write %d returned %v, want context.Canceled", n, err)
+				}
+				if _, err := s.Set(context.Background(), "k", "other", n); err != nil {
+					t.Fatalf("the write after write %d: %v", n, err)
+				}
+			}
+			t.Logf("%d of 60 cancelled", cancelled)
+		})
+	}
+}
+
+// The wait for another process's lock ends with the context, not BusyTimeout.
+func TestWaitForLockEndsWithContext(t *testing.T) {
+	dsn := "file:" + filepath.Join(t.TempDir(), "f.db")
+	open := func() *sqLiteStore[int] {
+		s, err := New[int](context.Background(), Options{DSN: dsn, Codec: &codec.JSON{}, BusyTimeout: 30 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s.(*sqLiteStore[int])
+	}
+	holder, s := open(), open()
+	tx, err := holder.begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := s.Set(ctx, "k", "a", 1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Set returned %v, want context.DeadlineExceeded", err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("Set returned after %v, long after its deadline", took)
+	}
+	tx.end()
+	if _, err := s.Set(context.Background(), "k", "a", 1); err != nil {
+		t.Errorf("Set after the lock was released: %v", err)
 	}
 }

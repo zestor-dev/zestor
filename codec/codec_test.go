@@ -179,3 +179,19 @@ func TestProtobufRejectsNil(t *testing.T) {
 		t.Error("Unmarshal into a pointer to another type succeeded")
 	}
 }
+
+func TestProtoEqual(t *testing.T) {
+	a, b := wrapperspb.String("x"), wrapperspb.String("x")
+	if _, err := (&Protobuf{}).Marshal(a); err != nil { // changes a's internal state
+		t.Fatal(err)
+	}
+	if !ProtoEqual(a, b) {
+		t.Error("equal messages reported as different")
+	}
+	if ProtoEqual(a, wrapperspb.String("y")) {
+		t.Error("different messages reported as equal")
+	}
+	if ProtoEqual(a, nil) || !ProtoEqual[*wrapperspb.StringValue](nil, nil) {
+		t.Error("nil is equal to nil only")
+	}
+}

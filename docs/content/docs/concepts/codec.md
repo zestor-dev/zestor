@@ -80,7 +80,15 @@ s, _ := sqlite.New[*pb.User](sqlite.Options{
 - Values must implement `proto.Message`
 - Requires `.proto` schema files
 
-Encoding is deterministic, map fields included, so writing an equal message again is reported as unchanged on `sqlite` and `postgres`. Protobuf does not promise the same bytes across library versions: after an upgrade, an equal message can be written once more as an update. Set a `CompareFn` that uses `proto.Equal` to compare messages instead of bytes.
+Encoding is deterministic, map fields included, so writing an equal message again is reported as unchanged on `sqlite` and `postgres`. Protobuf does not promise the same bytes across library versions: after an upgrade, an equal message can be written once more as an update. Set `CompareFn` to `codec.ProtoEqual` to compare messages instead of bytes.
+
+On `gomap`, always set it. The default comparison there is `reflect.DeepEqual`, which reads internal fields that encoding a message changes, so equal messages can be reported as updates, and comparing one while it is being encoded is a data race.
+
+```go
+opts := store.StoreOptions[*pb.User]{CompareFn: codec.ProtoEqual[*pb.User]}
+```
+
+If the message is a field of a struct, write a `CompareFn` that calls `codec.ProtoEqual` for that field.
 
 **Pros:**
 - Compact binary format
@@ -172,7 +180,7 @@ Popular alternatives you might implement:
 
 ## Round trip
 
-`Marshal` may encode one value as different bytes on each call. `Unmarshal(Marshal(v))` must produce a value equal to `v`. Remote `SetFn` compares those values, so a codec that inserts whitespace still applies the write once. Retries stop when the caller's context ends.
+`Marshal` may encode one value as different bytes on each call. `Unmarshal(Marshal(v))` must produce a value equal to `v`. Remote `SetFn` compares the bytes and, if they differ, those values, so a codec that inserts whitespace still applies the write once. A value that is not equal to itself, such as a YAML `.nan`, needs the same bytes each time. Retries stop when the caller's context ends.
 
 ## Codec Consistency
 

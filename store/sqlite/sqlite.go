@@ -406,20 +406,11 @@ func (s *sqLiteStore[T]) Set(ctx context.Context, kind, key string, value T) (st
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return store.SetUnchanged, err
 	}
-	// Rollback is driven by an explicit flag rather than by inspecting a named
-	// error: every `if err := ...` below shadows the outer err, so anything that
-	// keys off err would silently skip the rollback and leak the transaction —
-	// which in SQLite means holding the write lock for the life of the process.
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
+	defer tx.end()
 
 	// Try INSERT; on conflict the row exists and we decide whether to update.
 	res, err := tx.ExecContext(ctx, setQuery, kind, key, enc)
@@ -442,10 +433,9 @@ func (s *sqLiteStore[T]) Set(ctx context.Context, kind, key string, value T) (st
 			return store.SetUnchanged, err
 		}
 		if same {
-			if err := tx.Commit(); err != nil {
+			if err := tx.commit(ctx); err != nil {
 				return store.SetUnchanged, err
 			}
-			committed = true
 			return store.SetUnchanged, nil
 		}
 		if _, err := tx.ExecContext(ctx, updateQuery, enc, kind, key); err != nil {
@@ -454,10 +444,9 @@ func (s *sqLiteStore[T]) Set(ctx context.Context, kind, key string, value T) (st
 		result = store.SetUpdated
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := tx.commit(ctx); err != nil {
 		return store.SetUnchanged, err
 	}
-	committed = true
 
 	etype := store.EventTypeCreate
 	if result == store.SetUpdated {
@@ -476,16 +465,11 @@ func (s *sqLiteStore[T]) SetFn(ctx context.Context, kind, key string, fn func(v 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
+	defer tx.end()
 
 	var curBytes []byte
 	if err := tx.QueryRowContext(ctx, getQuery, kind, key).Scan(&curBytes); err != nil {
@@ -515,20 +499,18 @@ func (s *sqLiteStore[T]) SetFn(ctx context.Context, kind, key string, fn func(v 
 		same = s.compareFn(cur, nv)
 	}
 	if same {
-		if err := tx.Commit(); err != nil {
+		if err := tx.commit(ctx); err != nil {
 			return false, err
 		}
-		committed = true
 		return false, nil
 	}
 
 	if _, err := tx.ExecContext(ctx, updateQuery, newBytes, kind, key); err != nil {
 		return false, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := tx.commit(ctx); err != nil {
 		return false, err
 	}
-	committed = true
 
 	s.hub.Publish(kind, &store.Event[T]{Kind: kind, Name: key, EventType: store.EventTypeUpdate, Object: nv})
 	return true, nil
@@ -560,16 +542,11 @@ func (s *sqLiteStore[T]) SetMany(ctx context.Context, kind string, values map[st
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
+	defer tx.end()
 
 	existing, err := existingRowsTx(ctx, tx, kind, keys)
 	if err != nil {
@@ -610,10 +587,9 @@ func (s *sqLiteStore[T]) SetMany(ctx context.Context, kind string, values map[st
 		evs = append(evs, &store.Event[T]{Kind: kind, Name: k, EventType: etype, Object: v})
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := tx.commit(ctx); err != nil {
 		return err
 	}
-	committed = true
 
 	s.hub.Publish(kind, evs...)
 	return nil
@@ -628,7 +604,7 @@ const existingChunk = 500
 // unchanged must be skipped entirely, the way a single Set skips it. Only the
 // requested keys are read, so the cost follows the batch, not the kind. Each
 // chunk's rows are drained and closed before the next statement runs on tx.
-func existingRowsTx(ctx context.Context, tx *sql.Tx, kind string, keys []string) (map[string][]byte, error) {
+func existingRowsTx(ctx context.Context, tx *writeTx, kind string, keys []string) (map[string][]byte, error) {
 	out := make(map[string][]byte, len(keys))
 	for chunk := range slices.Chunk(keys, existingChunk) {
 		args := make([]any, 0, len(chunk)+1)
@@ -670,16 +646,11 @@ func (s *sqLiteStore[T]) Delete(ctx context.Context, kind, key string) (bool, T,
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return false, zero, err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
+	defer tx.end()
 
 	var prevBytes []byte
 	if err := tx.QueryRowContext(ctx, getQuery, kind, key).Scan(&prevBytes); err != nil {
@@ -696,10 +667,9 @@ func (s *sqLiteStore[T]) Delete(ctx context.Context, kind, key string) (bool, T,
 	if _, err := tx.ExecContext(ctx, deleteQuery, kind, key); err != nil {
 		return false, zero, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := tx.commit(ctx); err != nil {
 		return false, zero, err
 	}
-	committed = true
 
 	s.hub.Publish(kind, &store.Event[T]{Kind: kind, Name: key, EventType: store.EventTypeDelete, Object: prev})
 	return true, prev, nil

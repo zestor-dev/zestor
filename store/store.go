@@ -126,6 +126,9 @@ type Writer[T any] interface {
 	// stored value itself, so an in-place edit mutates the store even when fn
 	// returns an error or validation rejects the result.
 	//
+	// If ctx has ended by the time fn returns, nothing is written and SetFn
+	// returns an error matching ctx.Err().
+	//
 	// fn runs while the store's write lock is held. It must not call back into
 	// the store; doing so deadlocks.
 	SetFn(ctx context.Context, kind, key string, fn func(v T) (T, error)) (changed bool, err error)
@@ -408,6 +411,10 @@ type ValidateFunc[T any] func(v T) error
 // so it must not call back into the store.
 type CompareFunc[T any] func(prev, new T) bool
 
+// DefaultCompareFunc is reflect.DeepEqual. Do not use it for protocol buffer
+// messages: it reads internal fields that encoding a message changes, so equal
+// messages can differ, and comparing one while it is being encoded is a data
+// race. Set CompareFn to codec.ProtoEqual for them.
 func DefaultCompareFunc[T any](prev, new T) bool {
 	return reflect.DeepEqual(prev, new)
 }
