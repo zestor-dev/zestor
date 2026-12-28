@@ -29,6 +29,7 @@ jobs:
             remote/go.sum
             store/sqlite/go.sum
             store/postgres/go.sum
+            store/raft/go.sum
             tools/go.sum
 
       - name: gofmt
@@ -43,7 +44,7 @@ jobs:
 
       - name: go vet
         run: |
-          for m in . codec remote remote/conformance store/sqlite store/postgres; do
+          for m in . codec remote remote/conformance store/sqlite store/postgres store/raft; do
             echo "::group::go vet $m"
             (cd "$m" && go vet ./...) || exit 1
             echo "::endgroup::"
@@ -51,7 +52,7 @@ jobs:
 
       - name: staticcheck
         run: |
-          for m in . codec remote remote/conformance store/sqlite store/postgres; do
+          for m in . codec remote remote/conformance store/sqlite store/postgres store/raft; do
             echo "::group::staticcheck $m"
             (cd "$m" && go run honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION} ./...) || exit 1
             echo "::endgroup::"
@@ -81,6 +82,7 @@ jobs:
             remote/go.sum
             store/sqlite/go.sum
             store/postgres/go.sum
+            store/raft/go.sum
 
       # The workspace hides broken requires from every other job. Compile each
       # module with GOWORK=off, which is how a consumer builds it. go test
@@ -89,7 +91,7 @@ jobs:
       # be downloaded.
       - name: Build submodules without the workspace
         run: |
-          for m in codec remote store/sqlite store/postgres; do
+          for m in codec remote store/sqlite store/postgres store/raft; do
             echo "::group::GOWORK=off $m"
             (cd "$m" && GOWORK=off go test -run '^$' ./...) || exit 1
             echo "::endgroup::"
@@ -166,10 +168,25 @@ jobs:
           POSTGRES_REQUIRE: "1"
         run: go test -count=1 -race ./...
 
+  raft-store:
+    name: Raft store
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: store/raft/go.sum
+
+      - name: Raft store module
+        working-directory: store/raft
+        run: go test -count=1 -race ./...
+
   ci:
     name: CI
     runs-on: ubuntu-latest
-    needs: [lint, modules, unit, postgres-store]
+    needs: [lint, modules, unit, postgres-store, raft-store]
     if: always()
     steps:
       - name: OK
@@ -178,7 +195,8 @@ jobs:
           for job in "lint:${{ needs.lint.result }}" \
                      "modules:${{ needs.modules.result }}" \
                      "unit:${{ needs.unit.result }}" \
-                     "postgres-store:${{ needs.postgres-store.result }}"; do
+                     "postgres-store:${{ needs.postgres-store.result }}" \
+                     "raft-store:${{ needs.raft-store.result }}"; do
             name="${job%%:*}"; result="${job#*:}"
             echo "$name: $result"
             [[ "$result" == "success" ]] || failed=1

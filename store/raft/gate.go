@@ -1,0 +1,158 @@
+package raft
+
+import (
+	"fmt"
+	"io"
+	"sync/atomic"
+
+	"github.com/hashicorp/raft"
+)
+
+// The library (v1.8.0) installs any snapshot the leader sends. A leader that
+// missed a reply can send one from before what this node has applied. The
+// library then goes back to it, looks for the entries that follow, and panics
+// if this node has already deleted them.
+//
+// gate stands between the transport and the library, and handles that case as
+// the raft paper does: such a snapshot is acknowledged without being installed,
+// and entries this node no longer keeps are taken as matching. They do match:
+// what is applied is committed, and every leader has all committed entries.
+
+type transport interface {
+	raft.Transport
+	raft.WithPreVote
+	raft.WithClose
+}
+
+type gate struct {
+	transport
+	logs *logStore
+	out  chan raft.RPC
+	done chan struct{}
+}
+
+func newGate(t transport, logs *logStore) *gate {
+	return &gate{transport: t, logs: logs, out: make(chan raft.RPC), done: make(chan struct{})}
+}
+
+// Consumer implements raft.Transport.
+func (g *gate) Consumer() <-chan raft.RPC { return g.out }
+
+// run passes calls on one at a time, as the library handles them, so that what
+// it looks at does not change before the library has seen the call.
+func (g *gate) run(r *raft.Raft) {
+	for {
+		var rpc raft.RPC
+		select {
+		case rpc = <-g.transport.Consumer():
+		case <-g.done:
+			return
+		}
+		if g.logs.broken.Load() {
+			return // the node is stopping
+		}
+		switch q := rpc.Command.(type) {
+		case *raft.InstallSnapshotRequest:
+			if q.Term >= r.CurrentTerm() && q.LastLogIndex <= r.AppliedIndex() && g.kept(q.LastLogIndex, r.AppliedIndex()) != nil {
+				_, _ = io.Copy(io.Discard, rpc.Reader)
+				rpc.Respond(&raft.InstallSnapshotResponse{Term: r.CurrentTerm(), Success: true}, nil)
+				continue
+			}
+		case *raft.AppendEntriesRequest:
+			rpc.Command = g.skipDeleted(q, r.AppliedIndex())
+		}
+		answer := rpc.RespChan
+		own := make(chan raft.RPCResponse, 1)
+		rpc.RespChan = own
+		select {
+		case g.out <- rpc:
+		case <-g.done:
+			return
+		}
+		select {
+		case a := <-own:
+			answer <- a
+		case <-g.done:
+			return
+		}
+	}
+}
+
+// kept returns the oldest entry from index from to index to in the log.
+func (g *gate) kept(from, to uint64) *raft.Log {
+	first, err := g.logs.FirstIndex()
+	if err != nil || first == 0 {
+		return nil
+	}
+	for i := max(from, first); i <= to; i++ { // more than once only after a gap, which a snapshot leaves
+		var l raft.Log
+		if g.logs.GetLog(i, &l) == nil {
+			return &l
+		}
+	}
+	return nil
+}
+
+// skipDeleted moves the start of a request that lies in the deleted part of the
+// log to the oldest entry that is left.
+func (g *gate) skipDeleted(q *raft.AppendEntriesRequest, applied uint64) *raft.AppendEntriesRequest {
+	if q.PrevLogEntry == 0 || q.PrevLogEntry >= applied {
+		return q
+	}
+	l := g.kept(q.PrevLogEntry, applied)
+	if l == nil || l.Index == q.PrevLogEntry {
+		return q
+	}
+	c := *q
+	last := q.PrevLogEntry + uint64(len(q.Entries))
+	c.Entries = c.Entries[min(l.Index-q.PrevLogEntry, uint64(len(q.Entries))):]
+	c.PrevLogEntry, c.PrevLogTerm = l.Index, l.Term
+	c.LeaderCommitIndex = min(c.LeaderCommitIndex, max(last, l.Index)) // nothing beyond is known to match
+	return &c
+}
+
+func (g *gate) close() error { close(g.done); return nil }
+
+// logStore helps the library out in two more places.
+type logStore struct {
+	raft.LogStore
+	applied func() uint64
+	stop    func(error)
+	cut     bool // the end was removed, and nothing stored since
+	broken  atomic.Bool
+}
+
+// DeleteRange is called for two reasons. Old entries, which are all applied,
+// make room after a snapshot; the last of them is kept, to give gate an entry
+// to go by. Entries that the leader does not have are replaced, and those are
+// never applied.
+func (s *logStore) DeleteRange(from, to uint64) error {
+	if to <= s.applied() {
+		if to--; to < from {
+			return nil
+		}
+		return s.LogStore.DeleteRange(from, to)
+	}
+	if err := s.LogStore.DeleteRange(from, to); err != nil {
+		return err
+	}
+	s.cut = true // only the library's main loop gets here, and to StoreLogs
+	return nil
+}
+
+// StoreLogs stops the node if it fails after entries were removed for the new
+// ones. The library would go on as if it still had those: it would never catch
+// up, or acknowledge entries without the ones before them. A restart, which
+// reads the log again, repairs it.
+func (s *logStore) StoreLogs(l []*raft.Log) error {
+	err := s.LogStore.StoreLogs(l)
+	if err == nil {
+		s.cut = false
+	} else if s.cut {
+		s.broken.Store(true)
+		s.stop(fmt.Errorf("raft: cannot replace log entries, restart needed: %w", err))
+	}
+	return err
+}
+
+func (s *logStore) StoreLog(l *raft.Log) error { return s.StoreLogs([]*raft.Log{l}) }

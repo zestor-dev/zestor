@@ -1,0 +1,676 @@
+// Package raft replicates an in-memory zestor store over a small raft cluster.
+//
+// Every node holds the whole store. Writes are accepted by the leader only and
+// return once a majority has them on disk and the leader has applied them.
+// Reads and watches are served from memory on every node, and may lag. Call
+// Sync first for a read, or a watch with initial replay, that must not.
+//
+// The first start needs every node in Config.Peers. After that a majority is
+// enough. A node that lost its directory is replaced by the leader without
+// help, as long as the others are a majority of the members.
+package raft
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/hashicorp/raft"
+	"github.com/zestor-dev/zestor/codec"
+	"github.com/zestor-dev/zestor/store"
+	"github.com/zestor-dev/zestor/store/gomap"
+	"github.com/zestor-dev/zestor/store/internal/txn"
+	"golang.org/x/sync/semaphore"
+)
+
+var (
+	// ErrNotLeader means the node does not lead. Nothing was written.
+	ErrNotLeader = errors.New("raft: not the leader")
+	// ErrUncertain means the outcome of a write is unknown: it may have been
+	// applied, or may still be. Read the value back from the leader to find out.
+	// AddPeer and RemovePeer return it too; it is safe to call them again.
+	ErrUncertain = errors.New("raft: outcome unknown")
+	// ErrTooLarge means one write, or the writes of one SetMany or Update
+	// together, exceed Config.MaxEntry. Nothing was written.
+	ErrTooLarge = errors.New("raft: write too large")
+	// ErrNoLeader means Sync found no leader that a majority confirms.
+	ErrNoLeader = errors.New("raft: no confirmed leader")
+)
+
+type backend[T any] interface {
+	store.Store[T]
+	store.Pager[T]
+	store.Updater[T]
+	store.Dumper
+}
+
+// Store implements store.Store, Pager, Updater, and Dumper.
+type Store[T any] struct {
+	backend[T] // gomap: serves every read and watch
+	id         string
+	addr       raft.ServerAddress // host:port#identity
+	peerHosts  map[string]string
+	net        peers
+	retry      time.Duration // between attempts to join
+	lease      time.Duration // see checkLead
+	maxEntry   int
+	admitting  sync.Mutex
+	confirms   shared // that this node leads
+	asks       shared // the leader, for the same
+	r          *raft.Raft
+	gate       *gate
+	opened     chan struct{} // closed once r is set
+	codec      codec.Codec
+	validate   map[string]store.ValidateFunc[T]
+	compare    store.CompareFunc[T]
+	closers    []func() error
+
+	// ops: plain writes hold it shared until their entry is applied, Update
+	// holds it exclusively, so what Update reads is the latest state. Without a
+	// majority that can take long, so waiting for it has to end with ctx.
+	ops *semaphore.Weighted
+
+	life   sync.RWMutex // held shared by writes, so that Close waits for them
+	closed bool
+
+	mu     sync.Mutex
+	raw    map[string]map[string][]byte // encoded values; written by the FSM only
+	index  uint64                       // last entry applied
+	lead   *leadership                  // nil unless leading and caught up
+	leadCh chan struct{}                // closed and replaced when lead changes
+	turns  map[string]chan struct{}     // by host, held while a member is asked for its term
+	failed error                        // why this node stopped applying
+
+	regreet chan struct{} // a leadership transfer failed: resume leading
+	done    chan struct{}
+	down    chan struct{} // raft has shut down
+	checks  sync.WaitGroup
+	base    context.Context // ends with Close
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+
+	downOnce sync.Once
+}
+
+const exclusive = 1 << 30
+
+type leadership struct {
+	term   uint64
+	ctx    context.Context
+	cancel context.CancelFunc
+	given  map[context.Context]context.CancelFunc // what Lead returned; guarded by mu
+}
+
+type result[T any] struct {
+	term    uint64
+	set     store.SetResult
+	existed bool
+	prev    T
+	err     error
+}
+
+// ---- state machine. Raft calls these from one goroutine.
+
+func (s *Store[T]) fail(err error) error {
+	s.mu.Lock()
+	if s.failed == nil {
+		s.failed = err
+		s.endLead()
+		// Skipping an entry the others applied would make this node differ
+		// from them for good. Stop it, and end its watches.
+		go func() {
+			<-s.opened
+			_ = s.shutdown()
+			_ = s.backend.Close()
+		}()
+	}
+	s.mu.Unlock()
+	return err
+}
+
+// Err is why the node stopped by itself, or nil.
+func (s *Store[T]) Err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failed
+}
+
+func (s *Store[T]) applied() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.index
+}
+
+type fsm[T any] struct{ s *Store[T] }
+
+func (f fsm[T]) Apply(l *raft.Log) any {
+	s := f.s
+	res := result[T]{term: l.Term}
+	defer func() { s.mu.Lock(); s.index = max(s.index, l.Index); s.mu.Unlock() }()
+	if res.err = s.Err(); res.err != nil {
+		return res
+	}
+	if l.Index <= s.applied() {
+		return res // see Restore
+	}
+	c, err := decodeCommand(l.Data)
+	if err != nil {
+		res.err = s.fail(fmt.Errorf("entry %d: %w", l.Index, err))
+		return res
+	}
+	if c.Term != 0 && c.Term != l.Term {
+		res.err = ErrNotLeader // computed from a state that is no longer the latest
+		return res
+	}
+	if err := s.apply(c.Ops, &res); err != nil {
+		res.err = s.fail(fmt.Errorf("entry %d: %w", l.Index, err))
+	}
+	return res
+}
+
+func (s *Store[T]) apply(ops []op, res *result[T]) error {
+	ctx := context.Background()
+	todo := make([]op, 0, len(ops))
+	vals := make([]T, 0, len(ops))
+	s.mu.Lock()
+	for _, o := range ops {
+		prev, ok := s.raw[o.Kind][o.Key]
+		var v T
+		switch {
+		case o.Del && !ok, !o.Del && ok && bytes.Equal(prev, o.Raw):
+			continue
+		case o.Del:
+		default:
+			if err := s.codec.Unmarshal(o.Raw, &v); err != nil {
+				s.mu.Unlock()
+				return fmt.Errorf("%s/%s: %w", o.Kind, o.Key, err)
+			}
+		}
+		todo, vals = append(todo, o), append(vals, v)
+	}
+	s.mu.Unlock()
+
+	var err error
+	switch {
+	case len(todo) == 0:
+		return nil
+	case len(todo) == 1 && todo[0].Del:
+		res.existed, res.prev, err = s.backend.Delete(ctx, todo[0].Kind, todo[0].Key)
+	case len(todo) == 1:
+		res.set, err = s.backend.Set(ctx, todo[0].Kind, todo[0].Key, vals[0])
+	default:
+		err = s.backend.Update(ctx, func(tx store.Tx[T]) error {
+			for i, o := range todo {
+				var err error
+				if o.Del {
+					_, _, err = tx.Delete(o.Kind, o.Key)
+				} else {
+					_, err = tx.Set(o.Kind, o.Key, vals[i])
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, o := range todo {
+		if o.Del {
+			if delete(s.raw[o.Kind], o.Key); len(s.raw[o.Kind]) == 0 {
+				delete(s.raw, o.Kind)
+			}
+			continue
+		}
+		if s.raw[o.Kind] == nil {
+			s.raw[o.Kind] = map[string][]byte{}
+		}
+		// A copy: o.Raw is a part of the whole entry or snapshot.
+		s.raw[o.Kind][o.Key] = bytes.Clone(o.Raw)
+	}
+	return nil
+}
+
+type snapshot struct {
+	index uint64
+	raw   map[string]map[string][]byte
+}
+
+func (f fsm[T]) Snapshot() (raft.FSMSnapshot, error) {
+	s := f.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failed != nil {
+		return nil, s.failed
+	}
+	// The encoded values are never modified, so the maps are all there is to copy.
+	c := make(map[string]map[string][]byte, len(s.raw))
+	for k, m := range s.raw {
+		c[k] = maps.Clone(m)
+	}
+	return snapshot{s.index, c}, nil
+}
+
+func (p snapshot) Release() {}
+
+// Persist writes the state as one command, in key order. Term holds the index.
+func (p snapshot) Persist(sink raft.SnapshotSink) error {
+	c := command{Term: p.index}
+	for _, kind := range slices.Sorted(maps.Keys(p.raw)) {
+		for _, key := range slices.Sorted(maps.Keys(p.raw[kind])) {
+			c.Ops = append(c.Ops, op{Kind: kind, Key: key, Raw: p.raw[kind][key]})
+		}
+	}
+	if _, err := sink.Write(c.encode()); err != nil {
+		_ = sink.Cancel()
+		return err
+	}
+	return sink.Close()
+}
+
+// Restore applies the difference between the snapshot and the current state,
+// so that watches on this node see it as ordinary events.
+func (f fsm[T]) Restore(rc io.ReadCloser) error {
+	defer rc.Close()
+	s := f.s
+	if err := s.Err(); err != nil {
+		return err
+	}
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		return err
+	}
+	// An error leaves the state as it was. Raft then tries an older snapshot
+	// when starting, or asks the leader again.
+	c, err := decodeCommand(b)
+	if err != nil {
+		return fmt.Errorf("snapshot: %w", err)
+	}
+	// Raft may install a snapshot that is older than what this node has applied,
+	// and then gives it the entries after it again. Going back would show old
+	// values to watchers, and to a read after Sync. Keep the newer state, and
+	// let Apply skip what it already contains.
+	if c.Term < s.applied() {
+		return nil
+	}
+	want := map[id]struct{}{}
+	for _, o := range c.Ops {
+		want[id{o.Kind, o.Key}] = struct{}{}
+	}
+	var ops []op
+	s.mu.Lock()
+	for kind, m := range s.raw {
+		for key := range m {
+			if _, ok := want[id{kind, key}]; !ok {
+				ops = append(ops, op{Kind: kind, Key: key, Del: true})
+			}
+		}
+	}
+	s.mu.Unlock()
+	slices.SortFunc(ops, func(a, b op) int { return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Key, b.Key)) })
+	var res result[T]
+	if err := s.apply(append(ops, c.Ops...), &res); err != nil {
+		return fmt.Errorf("snapshot: %w", err)
+	}
+	s.mu.Lock()
+	s.index = c.Term
+	s.mu.Unlock()
+	return nil
+}
+
+type id struct{ kind, key string }
+
+// ---- writes
+
+func (s *Store[T]) enter(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.life.RLock()
+	if s.closed {
+		s.life.RUnlock()
+		return store.ErrClosed
+	}
+	if err := s.Err(); err != nil {
+		s.life.RUnlock()
+		return err
+	}
+	return nil
+}
+
+func (s *Store[T]) leading() *leadership {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lead
+}
+
+func (s *Store[T]) notLeader() error {
+	if _, id := s.r.LeaderWithID(); id != "" {
+		return fmt.Errorf("%w, %s is", ErrNotLeader, id)
+	}
+	return ErrNotLeader
+}
+
+// outcome waits for f. Raft (v1.8.0) forgets some of the entries it holds when it
+// shuts down, and never answers for them.
+func (s *Store[T]) outcome(f raft.Future) error {
+	ch := make(chan error, 1)
+	go func() { ch <- f.Error() }()
+	select {
+	case err := <-ch:
+		return err
+	case <-s.down:
+	}
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(10 * time.Millisecond):
+		return raft.ErrRaftShutdown
+	}
+}
+
+// logged submits an entry and waits for its result.
+func (s *Store[T]) logged(c command) result[T] {
+	data := c.encode()
+	if len(data) > s.maxEntry {
+		return result[T]{err: fmt.Errorf("%w: %d bytes, max %d", ErrTooLarge, len(data), s.maxEntry)}
+	}
+	f := s.r.Apply(data, 0)
+	switch err := s.outcome(f); {
+	case err == nil:
+		return f.Response().(result[T])
+	case errors.Is(err, raft.ErrNotLeader), errors.Is(err, raft.ErrLeadershipTransferInProgress):
+		// Raft refused the entry before it reached the log.
+		return result[T]{err: ErrNotLeader}
+	default:
+		return result[T]{err: fmt.Errorf("%w: %w", ErrUncertain, err)}
+	}
+}
+
+// propose waits for the entry or for ctx. release runs once the entry has its
+// result, which after a cancelled ctx is later than the return.
+func (s *Store[T]) propose(ctx context.Context, c command, release func()) result[T] {
+	if ctx.Done() == nil {
+		defer release()
+		return s.logged(c)
+	}
+	ch := make(chan result[T], 1)
+	go func() {
+		defer release()
+		ch <- s.logged(c)
+	}()
+	select {
+	case res := <-ch:
+		return res
+	case <-ctx.Done():
+		return result[T]{err: fmt.Errorf("%w: %w", ErrUncertain, ctx.Err())}
+	}
+}
+
+func (s *Store[T]) prepare(kind string, v T) ([]byte, error) {
+	if fn := s.validate[kind]; fn != nil {
+		if err := fn(v); err != nil {
+			return nil, err
+		}
+	}
+	return s.codec.Marshal(v)
+}
+
+func (s *Store[T]) write(ctx context.Context, ops ...op) result[T] {
+	if err := s.enter(ctx); err != nil {
+		return result[T]{err: err}
+	}
+	if s.leading() == nil {
+		s.life.RUnlock()
+		return result[T]{err: s.notLeader()}
+	}
+	if err := s.ops.Acquire(ctx, 1); err != nil {
+		s.life.RUnlock()
+		return result[T]{err: err}
+	}
+	return s.propose(ctx, command{Ops: ops}, func() { s.ops.Release(1); s.life.RUnlock() })
+}
+
+func (s *Store[T]) Set(ctx context.Context, kind, key string, v T) (store.SetResult, error) {
+	if s.compare != nil {
+		// Only the leader may decide with a caller's function: another version
+		// of it on another node would make the two differ.
+		var res store.SetResult
+		err := s.Update(ctx, func(tx store.Tx[T]) (err error) {
+			res, err = tx.Set(kind, key, v)
+			return err
+		})
+		if err != nil {
+			res = store.SetUnchanged
+		}
+		return res, err
+	}
+	if kind == "" {
+		return store.SetUnchanged, store.ErrKindRequired
+	}
+	if err := store.CheckName(kind, key); err != nil {
+		return store.SetUnchanged, err
+	}
+	raw, err := s.prepare(kind, v)
+	if err != nil {
+		return store.SetUnchanged, err
+	}
+	res := s.write(ctx, op{Kind: kind, Key: key, Raw: raw})
+	return res.set, res.err
+}
+
+func (s *Store[T]) SetMany(ctx context.Context, kind string, vals map[string]T) error {
+	if kind == "" {
+		return store.ErrKindRequired
+	}
+	if err := store.CheckName(kind, ""); err != nil {
+		return err
+	}
+	keys := slices.Sorted(maps.Keys(vals))
+	if s.compare != nil {
+		return s.Update(ctx, func(tx store.Tx[T]) error {
+			for _, k := range keys {
+				if _, err := tx.Set(kind, k, vals[k]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	ops := make([]op, 0, len(keys))
+	for _, k := range keys {
+		if err := store.CheckName(kind, k); err != nil {
+			return err
+		}
+		raw, err := s.prepare(kind, vals[k])
+		if err != nil {
+			return err
+		}
+		ops = append(ops, op{Kind: kind, Key: k, Raw: raw})
+	}
+	if len(ops) == 0 {
+		if err := s.enter(ctx); err != nil {
+			return err
+		}
+		s.life.RUnlock()
+		return nil
+	}
+	return s.write(ctx, ops...).err
+}
+
+func (s *Store[T]) Delete(ctx context.Context, kind, key string) (bool, T, error) {
+	if kind == "" {
+		var zero T
+		return false, zero, store.ErrKindRequired
+	}
+	res := s.write(ctx, op{Kind: kind, Key: key, Del: true})
+	return res.existed, res.prev, res.err
+}
+
+func (s *Store[T]) SetFn(ctx context.Context, kind, key string, fn func(T) (T, error)) (bool, error) {
+	changed := false
+	err := s.Update(ctx, func(tx store.Tx[T]) error {
+		v, ok, err := tx.Get(kind, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return store.ErrKeyNotFound
+		}
+		if v, err = fn(v); err != nil {
+			return err
+		}
+		res, err := tx.Set(kind, key, v)
+		changed = res != store.SetUnchanged
+		return err
+	})
+	return changed && err == nil, err
+}
+
+// reads serves an Update. No entry is in flight while it is used.
+type reads[T any] struct{ s *Store[T] }
+
+func (b reads[T]) Get(kind, key string) (e txn.Entry[T], ok bool, err error) {
+	e.Value, ok, err = b.s.backend.Get(context.Background(), kind, key)
+	b.s.mu.Lock()
+	e.Raw = b.s.raw[kind][key]
+	b.s.mu.Unlock()
+	return e, ok, err
+}
+
+func (b reads[T]) List(kind string) (map[string]txn.Entry[T], error) {
+	vals, err := b.s.backend.List(context.Background(), kind)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]txn.Entry[T], len(vals))
+	b.s.mu.Lock()
+	defer b.s.mu.Unlock()
+	for k, v := range vals {
+		out[k] = txn.Entry[T]{Value: v, Raw: b.s.raw[kind][k]}
+	}
+	return out, nil
+}
+
+func (b reads[T]) Prepare(kind string, v T) (txn.Entry[T], error) {
+	raw, err := b.s.prepare(kind, v)
+	return txn.Entry[T]{Value: v, Raw: raw}, err
+}
+
+func (b reads[T]) Same(prev, next txn.Entry[T]) (bool, error) {
+	if b.s.compare != nil {
+		return b.s.compare(prev.Value, next.Value), nil
+	}
+	return bytes.Equal(prev.Raw, next.Raw), nil
+}
+
+// Update implements store.Updater. fn runs on the leader; the other nodes get
+// only what it wrote.
+func (s *Store[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) error) error {
+	if err := s.enter(ctx); err != nil {
+		return err
+	}
+	if err := s.ops.Acquire(ctx, exclusive); err != nil {
+		s.life.RUnlock()
+		return err
+	}
+	release := sync.OnceFunc(func() { s.ops.Release(exclusive); s.life.RUnlock() })
+	handedOver := false
+	defer func() {
+		if !handedOver {
+			release()
+		}
+	}()
+	l := s.leading()
+	if l == nil {
+		return s.notLeader()
+	}
+	tx := txn.New[T](reads[T]{s})
+	defer tx.End()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	changes, err := tx.Changes()
+	if err != nil {
+		return err
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	c := command{Term: l.term, Ops: make([]op, 0, len(changes))}
+	for _, ch := range changes {
+		o := op{Kind: ch.Kind, Key: ch.Key}
+		if ch.Type == store.EventTypeDelete {
+			o.Del = true
+		} else {
+			o.Raw = ch.Entry.Raw
+		}
+		c.Ops = append(c.Ops, o)
+	}
+	handedOver = true
+	return s.propose(ctx, c, release).err
+}
+
+func (s *Store[T]) shutdown() error {
+	err := s.r.Shutdown().Error()
+	s.downOnce.Do(func() { close(s.down) })
+	return err
+}
+
+// Close stops the node. A leader should call TransferLeadership first, so that
+// the others do not have to wait for its heartbeats to time out.
+func (s *Store[T]) Close() error {
+	s.life.Lock()
+	defer s.life.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	close(s.done)
+	s.cancel()
+	// First of all: the others can elect a leader while raft shuts down.
+	s.stopLeading()
+	s.checks.Wait()
+	errs := []error{s.shutdown()}
+	s.wg.Wait()
+	errs = append(errs, s.backend.Close())
+	for _, c := range s.closers {
+		errs = append(errs, c())
+	}
+	return errors.Join(errs...)
+}
+
+func newStore[T any](o store.StoreOptions[T], c codec.Codec) *Store[T] {
+	// Whether a write changes anything is decided on the encoded bytes.
+	mem := gomap.NewIndexedMemStore(store.StoreOptions[T]{CompareFn: func(T, T) bool { return false }})
+	base, cancel := context.WithCancel(context.Background())
+	s := &Store[T]{
+		base: base, cancel: cancel,
+		backend: mem.(backend[T]), codec: c, validate: o.ValidateFns, compare: o.CompareFn,
+		ops: semaphore.NewWeighted(exclusive),
+		raw: map[string]map[string][]byte{}, turns: map[string]chan struct{}{}, leadCh: make(chan struct{}), regreet: make(chan struct{}, 1), opened: make(chan struct{}), done: make(chan struct{}), down: make(chan struct{}),
+	}
+	s.confirms.ask, s.asks.ask = s.confirmNow, s.askLeader
+	return s
+}
+
+var _ interface {
+	store.Store[int]
+	store.Pager[int]
+	store.Updater[int]
+	store.Dumper
+} = (*Store[int])(nil)

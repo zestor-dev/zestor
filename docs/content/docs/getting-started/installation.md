@@ -25,6 +25,7 @@ need:
 ```bash
 go get github.com/zestor-dev/zestor/store/sqlite
 go get github.com/zestor-dev/zestor/store/postgres
+go get github.com/zestor-dev/zestor/store/raft
 go get github.com/zestor-dev/zestor/remote
 go get github.com/zestor-dev/zestor/codec
 ```
@@ -87,6 +88,7 @@ import (
 | `store/gomap` | In-memory implementation |
 | `store/sqlite` | SQLite-backed persistent implementation |
 | `store/postgres` | PostgreSQL-backed implementation |
+| `store/raft` | In-memory implementation replicated over a raft cluster |
 | `remote` | Server and client for using a store over the network |
 | `codec` | Serialization codecs (JSON, Protobuf, YAML) |
 
