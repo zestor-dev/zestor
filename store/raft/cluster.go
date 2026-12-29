@@ -411,15 +411,32 @@ func (s *Store[T]) Leader() string {
 	return string(id)
 }
 
-// changed waits for a change of the members, or for ctx.
-func (s *Store[T]) changed(ctx context.Context, f raft.Future) error {
-	ch := make(chan error, 1)
-	go func() { ch <- s.outcome(f) }()
-	var err error
-	select {
-	case err = <-ch:
-	case <-ctx.Done():
-		return fmt.Errorf("%w: %w", ErrUncertain, ctx.Err())
+// changed has raft start a change of the members, and waits for it or for ctx.
+// Raft takes a change only once the one before is committed, and cannot be told
+// to stop waiting for that. So start is called with a short limit, repeatedly.
+func (s *Store[T]) changed(ctx context.Context, start func(limit time.Duration) raft.Future) error {
+	err := raft.ErrEnqueueTimeout
+	for errors.Is(err, raft.ErrEnqueueTimeout) {
+		if ctx.Err() != nil {
+			return ctx.Err() // it did not start
+		}
+		f := start(10 * time.Millisecond)
+		if ctx.Done() == nil {
+			err = s.outcome(f)
+			continue
+		}
+		ch := make(chan error, 1)
+		go func() { ch <- s.outcome(f) }()
+		select {
+		case err = <-ch:
+			continue
+		case <-ctx.Done():
+		}
+		select {
+		case err = <-ch: // most likely that it did not start
+		case <-time.After(10 * time.Millisecond):
+			return fmt.Errorf("%w: %w", ErrUncertain, ctx.Err())
+		}
 	}
 	switch {
 	case errors.Is(err, raft.ErrNotLeader), errors.Is(err, raft.ErrLeadershipTransferInProgress):
@@ -535,7 +552,9 @@ func (s *Store[T]) RemovePeer(ctx context.Context, id string) error {
 	if s.leading() == nil {
 		return s.notLeader()
 	}
-	return s.changed(ctx, s.r.RemoveServer(raft.ServerID(id), 0, 0))
+	return s.changed(ctx, func(limit time.Duration) raft.Future {
+		return s.r.RemoveServer(raft.ServerID(id), 0, limit)
+	})
 }
 
 // AddPeer adds the node at addr, a host:port, which must be running. It is not

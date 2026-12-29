@@ -58,7 +58,7 @@ Only the leader accepts writes. Another node returns `ErrNotLeader`, and `Leader
 | `ErrUncertain` | The write may have been applied, or may still be. Read the value back before trying again. |
 | `ErrTooLarge` | Nothing was written. The write exceeds `MaxEntry`, 8 MiB by default. |
 
-A write with a cancelled `ctx` also returns `ErrUncertain` if it was already on its way. `AddPeer` and `RemovePeer` return these two errors as well, and are safe to call again.
+A write with a cancelled `ctx` also returns `ErrUncertain` if it was already on its way. `AddPeer` and `RemovePeer` return these two errors as well, and are safe to call again. If `ctx` ends before the change has started, they return only its error, and nothing changed.
 
 Reads and watches are served from memory on every node, and may be slightly behind. Call `Sync` first when that matters. It works on every node, and returns once the node has applied every write acknowledged before the call:
 

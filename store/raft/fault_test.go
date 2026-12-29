@@ -489,6 +489,76 @@ func TestMemberChangeErrors(t *testing.T) {
 	}
 }
 
+// A change of the members that no majority has yet is not a success, however
+// often it is asked for, and waiting behind it ends with ctx.
+func TestMemberChangeWithoutAMajority(t *testing.T) {
+	c := newSim(t, 3, none(), Config{Heartbeat: 6 * time.Second})
+	bg := ctxT(t, 60*time.Second)
+	li, l := c.leaderWithin(30 * time.Second)
+	c.disks = append(c.disks, newDisk(t))
+	c.mu.Lock()
+	c.nodes = append(c.nodes, nil)
+	c.mu.Unlock()
+	c.start(3)
+	if err := l.Sync(bg); err != nil {
+		t.Fatal(err)
+	}
+	// Raft's own calls only: nodes still answer when asked who they are.
+	c.net.set(func() { c.net.noRaft = raft.ServerAddress(addr(li)) })
+	within := func(what string, call func(context.Context) error) error {
+		ctx, cancel := context.WithTimeout(bg, 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := call(ctx)
+		if d := time.Since(start); d > 250*time.Millisecond {
+			t.Errorf("%s returned after %v", what, d)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s: %v", what, err)
+		}
+		return err
+	}
+	add := func(ctx context.Context) error { return l.AddPeer(ctx, "n3", "n3") }
+	remove := func(ctx context.Context) error { return l.RemovePeer(ctx, addr((li+1)%3)) }
+	if err := within("AddPeer", add); !errors.Is(err, ErrUncertain) {
+		t.Errorf("AddPeer: %v", err)
+	}
+	if len(l.members()) != 4 {
+		t.Fatal("the change is not in the log")
+	}
+	_ = within("AddPeer again", add)
+	// Raft takes one change at a time, so this one never starts.
+	if err := within("RemovePeer", remove); errors.Is(err, ErrUncertain) {
+		t.Errorf("RemovePeer: %v", err)
+	}
+	// Nor does one that waits for another caller.
+	waiting, stop := context.WithCancel(bg)
+	done := make(chan error)
+	go func() { done <- add(waiting) }()
+	time.Sleep(50 * time.Millisecond)
+	_ = within("AddPeer behind another", add)
+	stop()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("AddPeer cancelled: %v", err)
+	}
+
+	c.net.heal()
+	for { // whoever leads by now
+		_, l = c.leaderWithin(30 * time.Second)
+		err := l.AddPeer(bg, "n3", "n3")
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ErrNotLeader) && !errors.Is(err, ErrUncertain) {
+			t.Fatalf("AddPeer with a majority: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := len(l.members()); n != 4 {
+		t.Errorf("%d members: a change that never started was made", n)
+	}
+}
+
 func TestAddAndRemovePeer(t *testing.T) {
 	c := newSim(t, 3, none(), Config{})
 	ctx := ctxT(t, 20*time.Second)

@@ -265,7 +265,7 @@ func FuzzApplyAnything(f *testing.F) {
 			s := replica()
 			defer s.backend.Close()
 			var res result[V]
-			if err := s.apply(start.Ops, &res); err != nil {
+			if err := s.apply(start.Ops, false, &res); err != nil {
 				t.Fatal(err)
 			}
 			before := fmt.Sprint(s.state())
@@ -275,7 +275,7 @@ func FuzzApplyAnything(f *testing.F) {
 			} else if c, derr := decodeCommand(b); derr != nil {
 				err = derr
 			} else {
-				err = s.apply(c.Ops, &res)
+				err = s.apply(c.Ops, c.Term != 0, &res)
 			}
 			now := fmt.Sprint(s.state())
 			if err != nil && now != before {

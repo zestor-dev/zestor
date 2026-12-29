@@ -164,7 +164,7 @@ func TestMeasureSizes(t *testing.T) {
 			ops = append(ops, op{Kind: "k", Key: k, Raw: raw})
 		}
 		var res result[V]
-		if err := s.apply(ops, &res); err != nil {
+		if err := s.apply(ops, false, &res); err != nil {
 			t.Fatal(err)
 		}
 		ops = nil

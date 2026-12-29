@@ -308,9 +308,12 @@ func (s *Store[T]) probe(ctx context.Context, host string) (answer, error) {
 // with another identity has lost its data; it is removed first, as raft can
 // only change one member at a time.
 func (s *Store[T]) admit(ctx context.Context, id, host string) error {
-	s.admitting.Lock()
-	defer s.admitting.Unlock()
-	if s.leading() == nil {
+	if err := s.admitting.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer s.admitting.Release(1)
+	l := s.leading()
+	if l == nil {
 		return s.notLeader()
 	}
 	a, err := s.net.call(ctx, host, message{Op: "probe", ID: s.id})
@@ -325,13 +328,21 @@ func (s *Store[T]) admit(ctx context.Context, id, host string) error {
 			continue
 		}
 		if string(m.Address) == a.Addr {
-			return nil
+			// That may be from a change that is not committed, and can still be
+			// undone by another leader. A later entry of this one settles it.
+			err := s.changed(ctx, func(limit time.Duration) raft.Future { return s.r.Barrier(limit) })
+			if err == nil && s.leading() != l {
+				return s.notLeader()
+			}
+			return err
 		}
 		if err := s.RemovePeer(ctx, id); err != nil {
 			return err
 		}
 	}
-	return s.changed(ctx, s.r.AddVoter(raft.ServerID(id), raft.ServerAddress(a.Addr), 0, 0))
+	return s.changed(ctx, func(limit time.Duration) raft.Future {
+		return s.r.AddVoter(raft.ServerID(id), raft.ServerAddress(a.Addr), 0, limit)
+	})
 }
 
 // ---- network

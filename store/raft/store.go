@@ -61,9 +61,9 @@ type Store[T any] struct {
 	retry      time.Duration // between attempts to join
 	lease      time.Duration // see checkLead
 	maxEntry   int
-	admitting  sync.Mutex
-	confirms   shared // that this node leads
-	asks       shared // the leader, for the same
+	admitting  *semaphore.Weighted // one at a time
+	confirms   shared              // that this node leads
+	asks       shared              // the leader, for the same
 	r          *raft.Raft
 	gate       *gate
 	opened     chan struct{} // closed once r is set
@@ -175,13 +175,15 @@ func (f fsm[T]) Apply(l *raft.Log) any {
 		res.err = ErrNotLeader // computed from a state that is no longer the latest
 		return res
 	}
-	if err := s.apply(c.Ops, &res); err != nil {
+	if err := s.apply(c.Ops, c.Term != 0, &res); err != nil {
 		res.err = s.fail(fmt.Errorf("entry %d: %w", l.Index, err))
 	}
 	return res
 }
 
-func (s *Store[T]) apply(ops []op, res *result[T]) error {
+// apply skips values that are stored already, unless they were decided: Update
+// logs only what the leader found to be a change, maybe by its CompareFn.
+func (s *Store[T]) apply(ops []op, decided bool, res *result[T]) error {
 	ctx := context.Background()
 	todo := make([]op, 0, len(ops))
 	vals := make([]T, 0, len(ops))
@@ -190,7 +192,7 @@ func (s *Store[T]) apply(ops []op, res *result[T]) error {
 		prev, ok := s.raw[o.Kind][o.Key]
 		var v T
 		switch {
-		case o.Del && !ok, !o.Del && ok && bytes.Equal(prev, o.Raw):
+		case o.Del && !ok, !o.Del && !decided && ok && bytes.Equal(prev, o.Raw):
 			continue
 		case o.Del:
 		default:
@@ -326,7 +328,7 @@ func (f fsm[T]) Restore(rc io.ReadCloser) error {
 	s.mu.Unlock()
 	slices.SortFunc(ops, func(a, b op) int { return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Key, b.Key)) })
 	var res result[T]
-	if err := s.apply(append(ops, c.Ops...), &res); err != nil {
+	if err := s.apply(append(ops, c.Ops...), false, &res); err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
 	s.mu.Lock()
@@ -359,6 +361,19 @@ func (s *Store[T]) leading() *leadership {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lead
+}
+
+// canWrite tells early whether a write would be refused here. Only the leader
+// runs validators.
+func (s *Store[T]) canWrite(ctx context.Context) error {
+	if err := s.enter(ctx); err != nil {
+		return err
+	}
+	defer s.life.RUnlock()
+	if s.leading() == nil {
+		return s.notLeader()
+	}
+	return nil
 }
 
 func (s *Store[T]) notLeader() error {
@@ -477,6 +492,9 @@ func (s *Store[T]) Set(ctx context.Context, kind, key string, v T) (store.SetRes
 	if err := store.CheckName(kind, key); err != nil {
 		return store.SetUnchanged, err
 	}
+	if err := s.canWrite(ctx); err != nil {
+		return store.SetUnchanged, err
+	}
 	raw, err := s.prepare(kind, v)
 	if err != nil {
 		return store.SetUnchanged, err
@@ -502,6 +520,11 @@ func (s *Store[T]) SetMany(ctx context.Context, kind string, vals map[string]T) 
 			}
 			return nil
 		})
+	}
+	if len(keys) > 0 {
+		if err := s.canWrite(ctx); err != nil {
+			return err
+		}
 	}
 	ops := make([]op, 0, len(keys))
 	for _, k := range keys {
@@ -691,7 +714,7 @@ func newStore[T any](o store.StoreOptions[T], c codec.Codec) *Store[T] {
 	s := &Store[T]{
 		base: base, cancel: cancel,
 		backend: mem.(backend[T]), codec: c, validate: o.ValidateFns, compare: o.CompareFn,
-		ops: semaphore.NewWeighted(exclusive),
+		ops: semaphore.NewWeighted(exclusive), admitting: semaphore.NewWeighted(1),
 		raw: map[string]map[string][]byte{}, turns: map[string]chan struct{}{}, leadCh: make(chan struct{}), regreet: make(chan struct{}, 1), opened: make(chan struct{}), done: make(chan struct{}), down: make(chan struct{}),
 	}
 	s.confirms.ask, s.asks.ask = s.confirmNow, s.askLeader

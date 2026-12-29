@@ -655,6 +655,72 @@ func TestValueThatDoesNotDecode(t *testing.T) {
 	}
 }
 
+// What a CompareFn calls a change is one for the watchers of every node, even if
+// the encoding is the same.
+func TestCompareFnDecides(t *testing.T) {
+	c := newSim(t, 3, store.StoreOptions[V]{CompareFn: func(V, V) bool { return false }}, Config{})
+	ctx := ctxT(t, 10*time.Second)
+	_, l := c.leader()
+	v := V{N: 1}
+	if _, err := l.Set(ctx, "k", "a", v); err != nil {
+		t.Fatal(err)
+	}
+	c.converge()
+	var chs []<-chan *store.Event[V]
+	for _, s := range c.all() {
+		ch, err := s.Watch(ctx, "k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		chs = append(chs, ch)
+	}
+	if res, err := l.Set(ctx, "k", "a", v); err != nil || res != store.SetUpdated {
+		t.Fatalf("Set = %v, %v", res, err)
+	}
+	if ok, err := l.SetFn(ctx, "k", "a", func(v V) (V, error) { return v, nil }); err != nil || !ok {
+		t.Fatalf("SetFn = %v, %v", ok, err)
+	}
+	if err := l.SetMany(ctx, "k", map[string]V{"a": v, "b": v}); err != nil {
+		t.Fatal(err)
+	}
+	for i, ch := range chs {
+		for _, want := range []string{"update a", "update a", "update a", "create b"} {
+			select {
+			case ev := <-ch:
+				if ev == nil {
+					t.Fatalf("node %d: the watch ended", i)
+				}
+				if got := fmt.Sprint(ev.EventType, " ", ev.Name); got != want {
+					t.Errorf("node %d: %s, want %s", i, got, want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Errorf("node %d: no event, want %s", i, want)
+			}
+		}
+	}
+}
+
+// Only the leader runs validators, and the codec.
+func TestFollowerDoesNotValidate(t *testing.T) {
+	invalid := errors.New("invalid")
+	c := newSim(t, 3, store.StoreOptions[V]{ValidateFns: map[string]store.ValidateFunc[V]{"k": func(V) error { return invalid }}}, Config{})
+	ctx := ctxT(t, 10*time.Second)
+	_, l := c.leader()
+	_, f := c.follower()
+	for s, want := range map[*Store[V]]error{l: invalid, f: ErrNotLeader} {
+		if _, err := s.Set(ctx, "k", "a", V{}); !errors.Is(err, want) {
+			t.Errorf("Set: %v, want %v", err, want)
+		}
+		if err := s.SetMany(ctx, "k", map[string]V{"a": {}}); !errors.Is(err, want) {
+			t.Errorf("SetMany: %v, want %v", err, want)
+		}
+	}
+	_ = f.Close()
+	if _, err := f.Set(ctx, "k", "a", V{}); !errors.Is(err, store.ErrClosed) {
+		t.Errorf("Set after Close: %v", err)
+	}
+}
+
 type panicky struct{ codec.JSON }
 
 func (c *panicky) Unmarshal(b []byte, v any) error {
