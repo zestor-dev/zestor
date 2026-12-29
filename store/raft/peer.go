@@ -247,7 +247,9 @@ func (s *Store[T]) confirmLead(l *leadership, limit time.Duration) (uint64, erro
 	votes := make(chan bool, len(members))
 	for _, m := range members {
 		if m.Address == s.addr {
-			votes <- true
+			// It may have voted for another leader, and only hear of it as such
+			// in a moment.
+			votes <- s.r.CurrentTerm() <= l.term
 			continue
 		}
 		go func() {
@@ -357,6 +359,8 @@ type mux struct {
 	ch   chan net.Conn
 	done chan struct{}
 	once sync.Once
+	ctx  context.Context // ends with Close
+	stop context.CancelFunc
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
@@ -388,6 +392,7 @@ const (
 
 func newMux(l net.Listener, c *tls.Config, addr string) *mux {
 	m := &mux{Listener: l, tls: c, addr: addr, ch: make(chan net.Conn), done: make(chan struct{}), conns: map[net.Conn]struct{}{}, idle: map[string][]idleConn{}, raft: map[*raftConn]struct{}{}, patience: 2 * time.Second}
+	m.ctx, m.stop = context.WithCancel(context.Background())
 	go m.accept()
 	return m
 }
@@ -499,14 +504,26 @@ func (m *mux) Close() error {
 	var err error
 	m.once.Do(func() {
 		close(m.done)
+		m.stop()
 		err = m.Listener.Close()
+		m.dropAccepted()
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		for c := range m.conns {
-			_ = c.Close()
+		for c := range m.raft {
+			_ = c.Conn.Close()
 		}
+		clear(m.raft)
 	})
 	return err
+}
+
+// dropAccepted ends the connections from other nodes, which connect again.
+func (m *mux) dropAccepted() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for c := range m.conns {
+		_ = c.Close()
+	}
 }
 
 // Addr is the full address, whose host may be a name.
@@ -526,7 +543,7 @@ func (m *mux) dial(ctx context.Context, host string) (net.Conn, error) {
 
 // Dial implements raft.StreamLayer.
 func (m *mux) Dial(a raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(m.ctx, timeout)
 	defer cancel()
 	c, err := m.dial(ctx, hostOf(a))
 	if err != nil {
@@ -546,8 +563,12 @@ func (m *mux) Dial(a raft.ServerAddress, timeout time.Duration) (net.Conn, error
 	}
 	r := &raftConn{Conn: c, m: m, to: a}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ctx.Err() != nil {
+		_ = c.Close()
+		return nil, net.ErrClosed
+	}
 	m.raft[r] = struct{}{}
-	m.mu.Unlock()
 	return r, c.SetWriteDeadline(time.Time{})
 }
 

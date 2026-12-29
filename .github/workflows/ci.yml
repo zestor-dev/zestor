@@ -181,7 +181,7 @@ jobs:
 
       - name: Raft store module
         working-directory: store/raft
-        run: go test -count=1 -race ./...
+        run: go test -count=1 -race -timeout=20m ./...
 
   ci:
     name: CI

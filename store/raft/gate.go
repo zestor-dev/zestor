@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sync/atomic"
+	"time"
 
 	"github.com/hashicorp/raft"
 )
@@ -31,9 +32,12 @@ type transport interface {
 type gate struct {
 	transport
 	most int // bytes of entries in one request, unless a single one is larger
-	logs *logStore
-	out  chan raft.RPC
-	done chan struct{}
+
+	patience time.Duration // for the next part of a snapshot
+	stuck    func()        // ends the connection it comes from, if set
+	logs     *logStore
+	out      chan raft.RPC
+	done     chan struct{}
 }
 
 func newGate(t transport, logs *logStore) *gate {
@@ -74,6 +78,9 @@ func (g *gate) run(r *raft.Raft) {
 		}
 		if g.logs.broken.Load() {
 			return // the node is stopping
+		}
+		if rpc.Reader != nil && g.stuck != nil {
+			rpc.Reader = &impatient{rpc.Reader, g}
 		}
 		switch q := rpc.Command.(type) {
 		case *raft.InstallSnapshotRequest:
@@ -133,6 +140,20 @@ func (g *gate) skipDeleted(q *raft.AppendEntriesRequest, applied uint64) *raft.A
 	c.PrevLogEntry, c.PrevLogTerm = l.Index, l.Term
 	c.LeaderCommitIndex = min(c.LeaderCommitIndex, max(last, l.Index)) // nothing beyond is known to match
 	return &c
+}
+
+// impatient reads a snapshot. The library does so in its main loop, without a
+// limit: if the connection has died without a sign, the node would do nothing
+// else any more.
+type impatient struct {
+	io.Reader
+	g *gate
+}
+
+func (r *impatient) Read(b []byte) (int, error) {
+	t := time.AfterFunc(r.g.patience, r.g.stuck)
+	defer t.Stop()
+	return r.Reader.Read(b)
 }
 
 func (g *gate) close() error { close(g.done); return nil }

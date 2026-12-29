@@ -167,6 +167,7 @@ func Run(t *testing.T, cfg Config) {
 		// --- optional capabilities ---------------------------------------
 		{"ValidationRejectsWrites", testValidationRejectsWrites},
 		{"CompareFnSuppressesUpdates", testCompareFnSuppressesUpdates},
+		{"CompareFnForcesUpdates", testCompareFnForcesUpdates},
 	}
 
 	for _, tc := range cases {
@@ -1746,6 +1747,48 @@ func testCompareFnSuppressesUpdates(t *testing.T, cfg Config) {
 	if ev := recv(t, cfg, ch); ev.EventType != store.EventTypeUpdate || ev.Object.Name != "b" {
 		t.Errorf("got %s %+v, want an update to Name=b", ev.EventType, ev.Object)
 	}
+}
+
+// CompareFn decides in the other direction as well: a write it calls a change is
+// one, for the caller and for watchers, even if the value is the same.
+func testCompareFnForcesUpdates(t *testing.T, cfg Config) {
+	if cfg.NewWithOptions == nil {
+		t.Skip("backend does not accept store.StoreOptions")
+	}
+	s := cfg.NewWithOptions(t, store.StoreOptions[Value]{CompareFn: func(prev, next Value) bool { return false }})
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := context.Background()
+	v := Value{Name: "a", N: 1}
+	mustSet(t, s, "k", "a", v)
+	ch := watchCtx(t, cfg, s, "k")
+	if res, err := s.Set(ctx, "k", "a", v); err != nil || res != store.SetUpdated {
+		t.Errorf("Set = %v, %v, want updated", res, err)
+	}
+	if err := s.SetMany(ctx, "k", map[string]Value{"a": v}); err != nil {
+		t.Errorf("SetMany: %v", err)
+	}
+	if changed, err := s.SetFn(ctx, "k", "a", func(v Value) (Value, error) { return v, nil }); err != nil || !changed {
+		t.Errorf("SetFn = %v, %v, want changed", changed, err)
+	}
+	n := 3
+	if u, ok := s.(store.Updater[Value]); ok {
+		n++
+		if err := u.Update(ctx, func(tx store.Tx[Value]) error {
+			res, err := tx.Set("k", "a", v)
+			if res != store.SetUpdated {
+				t.Errorf("Set in Update = %v, want updated", res)
+			}
+			return err
+		}); err != nil {
+			t.Errorf("Update: %v", err)
+		}
+	}
+	for range n {
+		if ev := recv(t, cfg, ch); ev.EventType != store.EventTypeUpdate || ev.Object != v {
+			t.Errorf("got %s %+v, want an update to %+v", ev.EventType, ev.Object, v)
+		}
+	}
+	expectNoEvent(t, cfg, ch)
 }
 
 func updater(t *testing.T, s store.Store[Value]) store.Updater[Value] {

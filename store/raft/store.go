@@ -71,6 +71,7 @@ type Store[T any] struct {
 	validate   map[string]store.ValidateFunc[T]
 	compare    store.CompareFunc[T]
 	closers    []func() error
+	hangUp     func() // ends all connections
 
 	// ops: plain writes hold it shared until their entry is applied, Update
 	// holds it exclusively, so what Update reads is the latest state. Without a
@@ -183,11 +184,13 @@ func (f fsm[T]) Apply(l *raft.Log) any {
 
 // apply skips values that are stored already, unless they were decided: Update
 // logs only what the leader found to be a change, maybe by its CompareFn.
+//
+// Nothing else writes to raw, so reading it here needs no lock. Decoding large
+// values under it would hold up all other calls.
 func (s *Store[T]) apply(ops []op, decided bool, res *result[T]) error {
 	ctx := context.Background()
 	todo := make([]op, 0, len(ops))
 	vals := make([]T, 0, len(ops))
-	s.mu.Lock()
 	for _, o := range ops {
 		prev, ok := s.raw[o.Kind][o.Key]
 		var v T
@@ -197,13 +200,12 @@ func (s *Store[T]) apply(ops []op, decided bool, res *result[T]) error {
 		case o.Del:
 		default:
 			if err := s.codec.Unmarshal(o.Raw, &v); err != nil {
-				s.mu.Unlock()
 				return fmt.Errorf("%s/%s: %w", o.Kind, o.Key, err)
 			}
 		}
+		o.Raw = bytes.Clone(o.Raw) // it is a part of the whole entry or snapshot
 		todo, vals = append(todo, o), append(vals, v)
 	}
-	s.mu.Unlock()
 
 	var err error
 	switch {
@@ -244,8 +246,7 @@ func (s *Store[T]) apply(ops []op, decided bool, res *result[T]) error {
 		if s.raw[o.Kind] == nil {
 			s.raw[o.Kind] = map[string][]byte{}
 		}
-		// A copy: o.Raw is a part of the whole entry or snapshot.
-		s.raw[o.Kind][o.Key] = bytes.Clone(o.Raw)
+		s.raw[o.Kind][o.Key] = o.Raw
 	}
 	return nil
 }
@@ -345,7 +346,11 @@ func (s *Store[T]) enter(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.life.RLock()
+	// Only Close locks it. It may have to wait for a write, and that for the
+	// disk; nothing else should.
+	if !s.life.TryRLock() {
+		return store.ErrClosed
+	}
 	if s.closed {
 		s.life.RUnlock()
 		return store.ErrClosed
@@ -679,6 +684,7 @@ func (s *Store[T]) still(ctx context.Context, l *leadership) error {
 }
 
 func (s *Store[T]) shutdown() error {
+	s.hangUp() // or raft would first finish what it sends and receives
 	err := s.r.Shutdown().Error()
 	s.downOnce.Do(func() { close(s.down) })
 	return err

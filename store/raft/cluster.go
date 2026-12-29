@@ -160,6 +160,11 @@ func open[T any](c Config, o store.StoreOptions[T], logs raft.LogStore, stable r
 		g.most = 16 << 20
 	}
 	s.closers = append([]func() error{g.close}, closers...)
+	s.hangUp = func() {}
+	if m, ok := net.(*mux); ok {
+		g.stuck, g.patience = m.dropAccepted, max(m.patience, callTimeout)
+		s.hangUp = func() { _ = tr.Close() }
+	}
 	s.id, s.addr, s.peerHosts, s.net = c.ID, tr.LocalAddr(), maps.Clone(c.Peers), net
 	if s.maxEntry = c.MaxEntry; s.maxEntry <= 0 {
 		s.maxEntry = 8 << 20

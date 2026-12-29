@@ -23,6 +23,7 @@ import (
 var (
 	chaosFor  = flag.Duration("chaos", 6*time.Second, "length of one chaos run")
 	chaosRuns = flag.Int("chaosruns", 4, "parallel chaos runs")
+	late      = flag.Duration("late", 500*time.Millisecond, "how long after its deadline a call may return")
 	noSync    = flag.Bool("nosync", false, "skip Sync before reads, to show that the checker finds stale ones")
 )
 
@@ -266,23 +267,55 @@ func (w *watched) follow(t *testing.T, s *Store[V], kind string) {
 func allMembers(t *testing.T, c *simCluster[V]) {
 	// Long enough to get through the queue of writes on a busy disk.
 	patient := func() context.Context { return ctxT(t, 5*time.Second) }
+next:
 	for end := time.Now().Add(40 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 		_, l := c.leaderWithin(time.Second)
 		if l == nil {
 			continue
 		}
-		// A write that succeeds settles every change logged before it.
-		if _, err := l.Set(patient(), "fence", "f", V{N: rand.Int()}); err != nil {
-			continue
-		}
-		if len(l.members()) == len(c.nodes) {
-			return
-		}
 		for i := range c.nodes {
-			_ = l.AddPeer(patient(), addr(i), c.cfg.Peers[addr(i)])
+			if l.AddPeer(patient(), addr(i), c.cfg.Peers[addr(i)]) != nil {
+				continue next
+			}
 		}
+		for i := range c.nodes { // each call said so
+			isMember(t, c, i, true)
+		}
+		return
 	}
 	t.Error("a removed node was not added again")
+}
+
+// isMember checks what a call that changed the members reported. Whoever leads,
+// now or later, has to agree. There has to be a majority.
+func isMember(t *testing.T, c *simCluster[V], i int, want bool) {
+	for end := time.Now().Add(25 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		_, l := c.leaderWithin(time.Second)
+		if l == nil {
+			continue
+		}
+		term := l.leading()
+		if l.Sync(ctxShort()) != nil {
+			continue
+		}
+		got := slices.ContainsFunc(l.members(), func(m raft.Server) bool { return string(m.ID) == addr(i) })
+		if term == nil || l.leading() != term { // may have been replaced since
+			continue
+		}
+		if got != want {
+			t.Errorf("node %d is a member: %v, but a change to %v was reported", i, got, want)
+		}
+		return
+	}
+	t.Errorf("nobody could tell whether node %d is a member", i)
+}
+
+// prompt reports a call that did not end with its ctx. The machine is busy, so
+// it is given some time.
+func prompt(t *testing.T, ctx context.Context, what string) {
+	if d, ok := ctx.Deadline(); ok && time.Since(d) > *late {
+		t.Errorf("%s returned %v after its deadline", what, time.Since(d))
+	}
 }
 
 func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
@@ -373,6 +406,7 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 					_, err = s.Set(ctx, "reg", i.key, V{Name: "bad"})
 					if errors.Is(err, errPicky) {
 						bad.Add(1)
+						prompt(t, ctx, i.op)
 						cancel()
 						continue
 					}
@@ -383,6 +417,7 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 					}
 				}
 				ret := time.Since(t0)
+				prompt(t, ctx, i.op)
 				cancel()
 				switch {
 				case err == nil:
@@ -456,7 +491,10 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 				case <-time.After(time.Millisecond):
 				}
 				s := c.all()[i]
-				if s.Sync(ctxShort()) != nil {
+				ctx := ctxShort()
+				err := s.Sync(ctx)
+				prompt(t, ctx, "Sync")
+				if err != nil {
 					continue
 				}
 				m, err := s.List(bg, "bank")
@@ -489,6 +527,7 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 					if _, err := s.Set(ctx, "big", fmt.Sprint(rand.IntN(3)), v); err == nil {
 						big.Add(1)
 					}
+					prompt(t, ctx, "a large Set")
 					cancel()
 				}
 			}
@@ -566,8 +605,12 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 		"restart leader":   func(li int, _ *Store[V]) { restart(li) },
 		"restart follower": func(li int, _ *Store[V]) { restart(other(li)) },
 		"restart all":      func(int, *Store[V]) { restart(every...) },
-		"transfer":         func(_ int, l *Store[V]) { _ = l.TransferLeadership(ctxShort()) },
-		"snapshot":         func(int, *Store[V]) { _ = c.all()[rand.IntN(n)].r.Snapshot().Error() },
+		"transfer": func(_ int, l *Store[V]) {
+			ctx := ctxShort()
+			_ = l.TransferLeadership(ctx)
+			prompt(t, ctx, "TransferLeadership")
+		},
+		"snapshot": func(int, *Store[V]) { _ = c.all()[rand.IntN(n)].r.Snapshot().Error() },
 		"wipe": func(int, *Store[V]) {
 			// Lost disks are only survivable while a majority has theirs: wait
 			// until the new node is back before anything else goes wrong.
@@ -581,8 +624,37 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 		},
 		"remove and add": func(li int, l *Store[V]) {
 			i := other(li)
-			_ = l.RemovePeer(ctxShort(), addr(i)) // after an error it may still happen
+			ctx := ctxShort()
+			err := l.RemovePeer(ctx, addr(i)) // after an error it may still happen
+			prompt(t, ctx, "RemovePeer")
+			if err == nil && rand.IntN(2) == 0 {
+				_ = l.TransferLeadership(ctxShort())
+				calm()
+				isMember(t, c, i, false)
+			}
 			time.Sleep(rand.N(300 * time.Millisecond))
+			// Add it while the leader reaches nobody but it, which is a majority
+			// in a cluster of 3 only. Another leader takes over then.
+			if li, l := c.leaderWithin(time.Second); l != nil && li != i && c.boot == nil && rand.IntN(3) > 0 {
+				leader, added := raft.ServerAddress(addr(li)), raft.ServerAddress(addr(i))
+				c.net.isolate(leader)
+				c.net.set(func() {
+					delete(c.net.cut, [2]raft.ServerAddress{leader, added})
+					delete(c.net.cut, [2]raft.ServerAddress{added, leader})
+				})
+				for range 4 {
+					ctx, cancel := context.WithTimeout(bg, 20*time.Millisecond)
+					err := l.AddPeer(ctx, addr(i), c.cfg.Peers[addr(i)])
+					prompt(t, ctx, "AddPeer")
+					cancel()
+					if err == nil {
+						time.Sleep(3 * c.cfg.Heartbeat) // until others may have elected one
+						calm()
+						isMember(t, c, i, true)
+						break
+					}
+				}
+			}
 			calm()
 			allMembers(t, c)
 			if err := c.all()[i].Ready(ctxT(t, 25*time.Second)); err != nil {

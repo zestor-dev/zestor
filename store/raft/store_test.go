@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -721,6 +722,52 @@ func TestFollowerDoesNotValidate(t *testing.T) {
 	}
 }
 
+// slowly takes its time to decode, as for a very large value.
+type slowly struct {
+	codec.JSON
+	on atomic.Bool
+}
+
+func (c *slowly) Unmarshal(b []byte, v any) error {
+	if c.on.Load() && bytes.Contains(b, []byte("large")) {
+		time.Sleep(time.Second)
+	}
+	return c.JSON.Unmarshal(b, v)
+}
+
+// While a node decodes a large value, or the many of a snapshot, other calls go
+// on.
+func TestDecodingBlocksNobody(t *testing.T) {
+	slow := &slowly{}
+	c := newSim(t, 3, none(), Config{Codec: slow, Heartbeat: 2 * time.Second})
+	ctx := ctxT(t, 20*time.Second)
+	_, l := c.leader()
+	_, f := c.follower()
+	if err := l.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	slow.on.Store(true)
+	done := make(chan error)
+	go func() { _, err := l.Set(ctx, "k", "a", V{Name: "large"}); done <- err }()
+	time.Sleep(1300 * time.Millisecond) // the leader tried it first; now it is applied
+	start := time.Now()
+	for _, s := range []*Store[V]{l, f} {
+		_ = s.Err()
+		_, _, _ = s.Get(ctx, "k", "b")
+		if s.leading() == nil {
+			_, _ = s.Set(ctx, "k", "b", V{})
+		} else if err := s.Sync(ctx); err != nil {
+			t.Error(err)
+		}
+	}
+	if d := time.Since(start); d > 300*time.Millisecond {
+		t.Errorf("other calls waited %v", d)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 type panicky struct{ codec.JSON }
 
 func (c *panicky) Unmarshal(b []byte, v any) error {
@@ -1032,6 +1079,49 @@ func TestConfirmNoticesALaterLeader(t *testing.T) {
 	}
 	if _, err := l.confirm(context.Background()); !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("a wiped node confirmed a deposed leader: %v", err)
+	}
+}
+
+// The same while only one of the others knows of the new leader, and this node
+// has voted for it: its own vote for itself must not count then. Its watch on
+// the leadership may be behind.
+func TestConfirmAsksItself(t *testing.T) {
+	ctx := ctxT(t, 20*time.Second)
+	c := newSim(t, 3, none(), Config{})
+	li, l := c.leader()
+	if _, err := l.Set(ctx, "k", "a", V{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	old := l.leading().term
+	// The third node hears from nobody, and stays at the old term.
+	behind := (li + 1) % 3
+	c.converge()
+	c.net.set(func() { c.net.noRaft = raft.ServerAddress(addr(behind)) })
+	if _, err := l.Set(ctx, "k", "a", V{N: 2}); err != nil { // so that it is not the one chosen
+		t.Fatal(err)
+	}
+	if err := l.TransferLeadership(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ni := 3 - li - behind
+	n := c.all()[ni]
+	for n.leading() == nil {
+		if ctx.Err() != nil {
+			t.Fatal("no new leader")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if term := c.all()[behind].r.CurrentTerm(); term > old {
+		t.Fatalf("the third node is at term %d already", term)
+	}
+	c.net.isolate(raft.ServerAddress(addr(ni)))
+	l.mu.Lock()
+	l.lead = &leadership{term: old, ctx: ctx, cancel: func() {}} // the news is late
+	l.mu.Unlock()
+	err := l.Sync(ctx)
+	l.stopLeading()
+	if !errors.Is(err, ErrNoLeader) {
+		t.Errorf("Sync on a replaced leader: %v", err)
 	}
 }
 

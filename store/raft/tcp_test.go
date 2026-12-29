@@ -3,11 +3,14 @@ package raft
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"github.com/hashicorp/raft"
 	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,6 +25,7 @@ type proxy struct {
 	net.Listener
 	to string
 	n  atomic.Int64 // connections so far
+	in atomic.Int64 // bytes that came in to the node behind it
 
 	mu      sync.Mutex
 	conns   map[*link]struct{}
@@ -157,6 +161,9 @@ func (p *proxy) pump(l *link, from, to net.Conn) {
 			n = rand.IntN(n + 1) // a part still gets there
 			err = net.ErrClosed
 		}
+		if from == l.a {
+			p.in.Add(int64(n))
+		}
 		if _, werr := to.Write(buf[:n]); werr != nil || err != nil {
 			return
 		}
@@ -239,6 +246,156 @@ func TestSlowLink(t *testing.T) {
 			}
 			t.Logf("caught up in %v", time.Since(start))
 		})
+	}
+}
+
+// nameOnly is fast for large values, also with the race detector.
+type nameOnly struct{}
+
+func (nameOnly) Marshal(v any) ([]byte, error)   { return []byte(v.(V).Name), nil }
+func (nameOnly) Unmarshal(b []byte, v any) error { *v.(*V) = V{Name: string(b)}; return nil }
+
+// midSnapshot returns a cluster in which the leader is sending a follower a
+// large snapshot, over a slow link.
+func midSnapshot(t *testing.T) (c *simCluster[V], p *proxy, l, f *Store[V]) {
+	ctx := ctxT(t, 60*time.Second)
+	c, ps := newTCP(t, 3, nil, Config{Heartbeat: time.Second, TrailingLogs: 1, Codec: nameOnly{}}, none())
+	_, l = c.leader()
+	fi, f := c.follower()
+	p = ps[fi]
+	p.set(func() { p.cut = true })
+	for n := 1; n > 0; time.Sleep(10 * time.Millisecond) {
+		p.drop()
+		p.set(func() { n = len(p.conns) })
+	}
+	for i := range 6 {
+		if err := l.SetMany(ctx, "k", map[string]V{fmt.Sprint(i): {Name: strings.Repeat("x", 2<<20)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.r.Snapshot().Error(); err != nil {
+		t.Fatal(err)
+	}
+	from := p.in.Load()
+	p.set(func() { p.cut, p.rate = false, 4<<20 })
+	for p.in.Load() < from+2<<20 {
+		if ctx.Err() != nil {
+			t.Fatal("no snapshot is being sent")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return c, p, l, f
+}
+
+// closes checks that Close returns, whatever the network does.
+func closes(t *testing.T, s *Store[V]) {
+	t.Helper()
+	start := time.Now()
+	done := make(chan struct{})
+	go func() { _ = s.Close(); close(done) }()
+	select {
+	case <-done:
+		t.Logf("closed in %v", time.Since(start))
+	case <-time.After(3 * time.Second):
+		t.Error("Close waits for the network")
+	}
+}
+
+func TestStalledSnapshot(t *testing.T) {
+	t.Run("close the sender", func(t *testing.T) {
+		t.Parallel()
+		_, p, l, _ := midSnapshot(t)
+		p.set(func() { p.stall = true })
+		closes(t, l)
+	})
+	t.Run("close the receiver", func(t *testing.T) {
+		t.Parallel()
+		_, p, _, f := midSnapshot(t)
+		p.set(func() { p.stall = true })
+		closes(t, f)
+	})
+	// Raft receives a snapshot in its main loop. If the connection dies without a
+	// sign, the node must not wait for the rest for ever.
+	t.Run("try again", func(t *testing.T) {
+		t.Parallel()
+		_, p, l, f := midSnapshot(t)
+		p.set(func() { p.rate = 0 })
+		p.silence()
+		start := time.Now()
+		for f.applied() < l.applied() {
+			if time.Since(start) > 60*time.Second {
+				t.Fatal("the follower is stuck")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Logf("caught up after %v", time.Since(start))
+	})
+}
+
+// Raft does not close the connections it opened.
+func TestCloseEndsConnections(t *testing.T) {
+	c, _ := newTCP(t, 3, nil, Config{}, none())
+	ctx := ctxT(t, 20*time.Second)
+	_, l := c.leader()
+	for i := range 20 {
+		if _, err := l.Set(ctx, "k", "a", V{N: i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range c.all() {
+		m := s.net.(*mux)
+		m.mu.Lock()
+		var open []net.Conn
+		for r := range m.raft {
+			open = append(open, r.Conn)
+		}
+		for r := range m.conns {
+			open = append(open, r)
+		}
+		m.mu.Unlock()
+		if s == l && len(open) < 4 {
+			t.Errorf("%d connections, expected more", len(open))
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range open {
+			if err := o.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("a connection to %v is still open", o.RemoteAddr())
+			}
+		}
+	}
+}
+
+// Close does not wait for a node that cannot be reached either.
+func TestCloseWhileConnecting(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0") // accepts, and never answers
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	own, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newMux(own, selfSigned(t), "x")
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Dial(raft.ServerAddress(ln.Addr().String()+"#a"), 20*time.Second)
+		done <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	_ = m.Close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("connected")
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("still connecting after Close")
+	}
+	if _, err := m.Dial(raft.ServerAddress(ln.Addr().String()+"#a"), time.Second); err == nil {
+		t.Error("connected after Close")
 	}
 }
 
