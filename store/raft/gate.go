@@ -84,6 +84,14 @@ func (g *gate) run(r *raft.Raft) {
 		}
 		switch q := rpc.Command.(type) {
 		case *raft.InstallSnapshotRequest:
+			// The library notes the leader, but does not become its follower if it
+			// is a candidate, as it does for entries. Only a follower forgets a
+			// leader that is gone: until then, this node would refuse its vote to
+			// all others. So announce the leader with a request without entries.
+			hello := &raft.AppendEntriesRequest{RPCHeader: q.RPCHeader, Term: q.Term}
+			if _, ok := g.pass(raft.RPC{Command: hello}); !ok {
+				return
+			}
 			if q.Term >= r.CurrentTerm() && q.LastLogIndex <= r.AppliedIndex() && g.kept(q.LastLogIndex, r.AppliedIndex()) != nil {
 				_, _ = io.Copy(io.Discard, rpc.Reader)
 				rpc.Respond(&raft.InstallSnapshotResponse{Term: r.CurrentTerm(), Success: true}, nil)
@@ -92,20 +100,28 @@ func (g *gate) run(r *raft.Raft) {
 		case *raft.AppendEntriesRequest:
 			rpc.Command = g.skipDeleted(q, r.AppliedIndex())
 		}
-		answer := rpc.RespChan
-		own := make(chan raft.RPCResponse, 1)
-		rpc.RespChan = own
-		select {
-		case g.out <- rpc:
-		case <-g.done:
+		a, ok := g.pass(rpc)
+		if !ok {
 			return
 		}
-		select {
-		case a := <-own:
-			answer <- a
-		case <-g.done:
-			return
-		}
+		rpc.RespChan <- a
+	}
+}
+
+// pass has the library handle a call. It returns false once the gate is closed.
+func (g *gate) pass(rpc raft.RPC) (a raft.RPCResponse, ok bool) {
+	own := make(chan raft.RPCResponse, 1)
+	rpc.RespChan = own
+	select {
+	case g.out <- rpc:
+	case <-g.done:
+		return a, false
+	}
+	select {
+	case a = <-own:
+		return a, true
+	case <-g.done:
+		return a, false
 	}
 }
 

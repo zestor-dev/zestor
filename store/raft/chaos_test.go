@@ -318,6 +318,13 @@ func prompt(t *testing.T, ctx context.Context, what string) {
 	}
 }
 
+// The checker needs memory by the square of the number of operations on a key,
+// which is a hundred gigabytes for a few minutes of 30 clusters. So other keys
+// are used after a while, and few clusters are checked at once.
+const keysFor = 5 * time.Second
+
+var checks = make(chan struct{}, 2)
+
 func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 	n := len(c.nodes)
 	bg := context.Background()
@@ -361,7 +368,7 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 						}
 					}
 				}
-				i := in{op: []string{"get", "get", "set", "del", "incr", "incr", "same", "refuse", "bad"}[rand.IntN(9)], key: fmt.Sprint(rand.IntN(8)), n: rand.IntN(5)}
+				i := in{op: []string{"get", "get", "set", "del", "incr", "incr", "same", "refuse", "bad"}[rand.IntN(9)], key: fmt.Sprintf("%d-%d", time.Since(t0)/keysFor, rand.IntN(8)), n: rand.IntN(5)}
 				ctx, cancel := bg, context.CancelFunc(func() {})
 				if rand.IntN(3) == 0 {
 					ctx, cancel = context.WithTimeout(bg, rand.N(30*time.Millisecond))
@@ -619,7 +626,7 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 			s := c.wipe(i)
 			attend(i, s)
 			if err := s.Ready(ctxT(t, 25*time.Second)); err != nil {
-				t.Errorf("wiped node %d did not come back: %v", i, err)
+				t.Errorf("wiped node %d did not come back: %v%s", i, err, c.describe())
 			}
 		},
 		"remove and add": func(li int, l *Store[V]) {
@@ -671,7 +678,7 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 			calm()
 			healed := time.Now()
 			if li, l = c.leaderWithin(25 * time.Second); l == nil {
-				t.Error("no leader 25s after the faults ended")
+				t.Error("no leader 25s after the faults ended", c.describe())
 				break
 			}
 			worst = max(worst, time.Since(healed))
@@ -732,6 +739,8 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 			t.Errorf("node %d still led for %v after node %d took over", terms[i-1].node, over, terms[i].node)
 		}
 	}
+	checks <- struct{}{}
+	defer func() { <-checks }()
 	checking := time.Now()
 	res, _ := porcupine.CheckOperationsVerbose(model.ToModel(), hist, 40*time.Second)
 	t.Logf("%d ops ok, %d unknown, %d refused; %d transfers, %d totals; %d bad, %d large; %d terms; faults %v; slowest recovery %v; load ended in %v, settled in %v; check %v in %v",
@@ -739,6 +748,24 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 	if res != porcupine.Ok {
 		t.Errorf("history is not linearizable: %v", res)
 	}
+}
+
+// describe tells what every node knows, to find out why there is no leader.
+func (c *simCluster[T]) describe() string {
+	var b strings.Builder
+	for i, s := range c.all() {
+		fmt.Fprintf(&b, "\nnode %d: %v in term %d, applied %d of %d, err %v, members", i, s.r.State(), s.r.CurrentTerm(), s.r.AppliedIndex(), s.r.LastIndex(), s.Err())
+		for _, m := range s.members() {
+			current := ""
+			for _, o := range c.all() {
+				if o.addr == m.Address {
+					current = " (runs)"
+				}
+			}
+			fmt.Fprintf(&b, " %s%s", m.ID, current)
+		}
+	}
+	return b.String()
 }
 
 func ctxShort() context.Context {

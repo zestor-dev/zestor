@@ -53,6 +53,9 @@ func (c Config) raft() *raft.Config {
 	rc := raft.DefaultConfig()
 	rc.LocalID = raft.ServerID(c.ID)
 	rc.BatchApplyCh = true
+	// A leader may remove itself. Raft would shut down then, without a word to
+	// this package or an answer to all the writes, and could not be added again.
+	rc.ShutdownOnRemove = false
 	if c.LogOutput == nil {
 		c.LogOutput = io.Discard
 	}
@@ -272,7 +275,7 @@ func (s *Store[T]) followLeadership(notify <-chan bool) {
 // any earlier leader acknowledged.
 func (s *Store[T]) greet(ctx context.Context) {
 	for ctx.Err() == nil {
-		res := s.logged(command{})
+		res := s.logged(command{}.encode())
 		if res.err == nil {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -368,6 +371,11 @@ func (s *Store[T]) Lead(ctx context.Context) (context.Context, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		select {
+		case <-s.done:
+			return nil, store.ErrClosed
+		default:
 		}
 		s.mu.Lock()
 		l, ch, failed := s.lead, s.leadCh, s.failed
@@ -549,6 +557,7 @@ func (s *Store[T]) TransferLeadership(ctx context.Context) error {
 
 // RemovePeer takes a member out of the cluster. Also remove it from Peers on
 // every node, or it comes back when it starts with an empty Dir.
+// A leader can remove itself, and then no longer leads.
 func (s *Store[T]) RemovePeer(ctx context.Context, id string) error {
 	if err := s.enter(ctx); err != nil {
 		return err

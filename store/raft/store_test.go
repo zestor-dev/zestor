@@ -531,7 +531,7 @@ func TestUpdateFromAnOldTermIsRefused(t *testing.T) {
 	ctx := context.Background()
 	_, _ = l.Set(ctx, "k", "a", V{N: 1})
 	raw := []byte(`{"name":"","n":9}`)
-	res := l.logged(command{Term: l.leading().term - 1, Ops: []op{{Kind: "k", Key: "a", Raw: raw}}})
+	res := l.logged(command{Term: l.leading().term - 1, Ops: []op{{Kind: "k", Key: "a", Raw: raw}}}.encode())
 	if !errors.Is(res.err, ErrNotLeader) {
 		t.Fatal(res.err)
 	}
@@ -571,7 +571,7 @@ func TestOlderNodeKeepsUnknownFields(t *testing.T) {
 	}
 	ch, _ := old.Watch(ctx, "k")
 	for _, s := range []string{`{"n":1,"new":"x"}`, `{"n":1,"new":"y"}`} { // differ only in the new field
-		if r := old.logged(command{Ops: []op{{Kind: "k", Key: "a", Raw: []byte(s)}}}); r.err != nil {
+		if r := old.logged(command{Ops: []op{{Kind: "k", Key: "a", Raw: []byte(s)}}}.encode()); r.err != nil {
 			t.Fatal(r.err)
 		}
 		<-ch
@@ -600,7 +600,7 @@ func TestNodeThatCannotApplyStops(t *testing.T) {
 	ctx := ctxT(t, 10*time.Second)
 	_, l := c.leader()
 	ch, _ := l.Watch(ctx, "k")
-	r := l.logged(command{Ops: []op{{Kind: "k", Key: "a", Raw: []byte("{")}}})
+	r := l.logged(command{Ops: []op{{Kind: "k", Key: "a", Raw: []byte("{")}}}.encode())
 	if r.err == nil || l.Err() == nil {
 		t.Fatal("applied garbage")
 	}

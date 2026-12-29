@@ -97,7 +97,7 @@ type Store[T any] struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 
-	downOnce sync.Once
+	doneOnce, downOnce sync.Once
 }
 
 const exclusive = 1 << 30
@@ -382,7 +382,12 @@ func (s *Store[T]) canWrite(ctx context.Context) error {
 }
 
 func (s *Store[T]) notLeader() error {
-	if _, id := s.r.LeaderWithID(); id != "" {
+	select {
+	case <-s.done:
+		return store.ErrClosed
+	default:
+	}
+	if _, id := s.r.LeaderWithID(); id != "" && string(id) != s.id {
 		return fmt.Errorf("%w, %s is", ErrNotLeader, id)
 	}
 	return ErrNotLeader
@@ -406,12 +411,8 @@ func (s *Store[T]) outcome(f raft.Future) error {
 	}
 }
 
-// logged submits an entry and waits for its result.
-func (s *Store[T]) logged(c command) result[T] {
-	data := c.encode()
-	if len(data) > s.maxEntry {
-		return result[T]{err: fmt.Errorf("%w: %d bytes, max %d", ErrTooLarge, len(data), s.maxEntry)}
-	}
+// logged submits an encoded command and waits for its result.
+func (s *Store[T]) logged(data []byte) result[T] {
 	f := s.r.Apply(data, 0)
 	switch err := s.outcome(f); {
 	case err == nil:
@@ -427,14 +428,21 @@ func (s *Store[T]) logged(c command) result[T] {
 // propose waits for the entry or for ctx. release runs once the entry has its
 // result, which after a cancelled ctx is later than the return.
 func (s *Store[T]) propose(ctx context.Context, c command, release func()) result[T] {
+	// Here, as the values may be the caller's own memory, depending on Codec: it
+	// is not to be read any more once the write has returned.
+	data := c.encode()
+	if len(data) > s.maxEntry {
+		release()
+		return result[T]{err: fmt.Errorf("%w: %d bytes, max %d", ErrTooLarge, len(data), s.maxEntry)}
+	}
 	if ctx.Done() == nil {
 		defer release()
-		return s.logged(c)
+		return s.logged(data)
 	}
 	ch := make(chan result[T], 1)
 	go func() {
 		defer release()
-		ch <- s.logged(c)
+		ch <- s.logged(data)
 	}()
 	select {
 	case res := <-ch:
@@ -478,6 +486,12 @@ func (s *Store[T]) write(ctx context.Context, ops ...op) result[T] {
 }
 
 func (s *Store[T]) Set(ctx context.Context, kind, key string, v T) (store.SetResult, error) {
+	if kind == "" {
+		return store.SetUnchanged, store.ErrKindRequired
+	}
+	if err := store.CheckName(kind, key); err != nil {
+		return store.SetUnchanged, err
+	}
 	if s.compare != nil {
 		// Only the leader may decide with a caller's function: another version
 		// of it on another node would make the two differ.
@@ -490,12 +504,6 @@ func (s *Store[T]) Set(ctx context.Context, kind, key string, v T) (store.SetRes
 			res = store.SetUnchanged
 		}
 		return res, err
-	}
-	if kind == "" {
-		return store.SetUnchanged, store.ErrKindRequired
-	}
-	if err := store.CheckName(kind, key); err != nil {
-		return store.SetUnchanged, err
 	}
 	if err := s.canWrite(ctx); err != nil {
 		return store.SetUnchanged, err
@@ -516,7 +524,7 @@ func (s *Store[T]) SetMany(ctx context.Context, kind string, vals map[string]T) 
 		return err
 	}
 	keys := slices.Sorted(maps.Keys(vals))
-	if s.compare != nil {
+	if s.compare != nil && len(keys) > 0 {
 		return s.Update(ctx, func(tx store.Tx[T]) error {
 			for _, k := range keys {
 				if _, err := tx.Set(kind, k, vals[k]); err != nil {
@@ -693,16 +701,16 @@ func (s *Store[T]) shutdown() error {
 // Close stops the node. A leader should call TransferLeadership first, so that
 // the others do not have to wait for its heartbeats to time out.
 func (s *Store[T]) Close() error {
+	// First of all: the others can elect a leader while raft shuts down. And an
+	// Update, which is waited for next, may only end when its Lead does.
+	s.doneOnce.Do(func() { close(s.done); s.stopLeading() })
 	s.life.Lock()
 	defer s.life.Unlock()
 	if s.closed {
 		return nil
 	}
 	s.closed = true
-	close(s.done)
 	s.cancel()
-	// First of all: the others can elect a leader while raft shuts down.
-	s.stopLeading()
 	s.checks.Wait()
 	errs := []error{s.shutdown()}
 	s.wg.Wait()

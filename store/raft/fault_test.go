@@ -303,6 +303,68 @@ func TestWipedNodeIsReplaced(t *testing.T) {
 	}
 }
 
+// A node that comes back is a candidate when the leader sends it a snapshot. If
+// that is the last thing the leader does, the others must still elect another.
+func TestLeaderLostRightAfterItSentASnapshot(t *testing.T) {
+	ctx := ctxT(t, 40*time.Second)
+	c := newSim(t, 3, none(), Config{TrailingLogs: 1, SnapshotInterval: time.Hour})
+	li, l := c.leader()
+	bi := (li + 1) % 3 // comes back
+	b, leader := c.all()[bi], raft.ServerAddress(addr(li))
+	c.net.isolate(raft.ServerAddress(addr(bi)))
+	for i := range 20 {
+		if _, err := l.Set(ctx, "k", "a", V{N: i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.r.Snapshot().Error(); err != nil {
+		t.Fatal(err)
+	}
+	// The third node has more than the snapshot, so only it can win.
+	if _, err := l.Set(ctx, "k", "a", V{N: 99}); err != nil {
+		t.Fatal(err)
+	}
+	for c.all()[3-li-bi].applied() < l.applied() {
+		time.Sleep(time.Millisecond)
+	}
+	for b.r.State() != raft.Candidate {
+		if ctx.Err() != nil {
+			t.Fatal("the node on its own did not become a candidate")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// The snapshot arrives, and nothing else from the leader.
+	snaps, err := c.disks[li].snaps.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, rc, err := c.disks[li].snaps.Open(snaps[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	resp := make(chan raft.RPCResponse, 1)
+	b.gate.transport.(*simTransport).ch <- raft.RPC{RespChan: resp, Reader: rc, Command: &raft.InstallSnapshotRequest{
+		RPCHeader:       raft.RPCHeader{ProtocolVersion: raft.ProtocolVersionMax, ID: []byte(l.id), Addr: []byte(l.addr)},
+		SnapshotVersion: m.Version, Term: l.r.CurrentTerm(), Leader: []byte(l.addr),
+		LastLogIndex: m.Index, LastLogTerm: m.Term, Size: m.Size,
+		Configuration: raft.EncodeConfiguration(m.Configuration), ConfigurationIndex: m.ConfigurationIndex,
+	}}
+	if a := <-resp; a.Error != nil || !a.Response.(*raft.InstallSnapshotResponse).Success {
+		t.Fatalf("snapshot: %+v", a)
+	}
+	c.net.heal()
+	c.net.isolate(leader)
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if s := c.all()[3-li-bi]; b.leading() != nil || s.leading() != nil {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("two of three nodes run, and elect no leader", c.describe())
+		}
+	}
+}
+
 // A known limit of the raft library: a node refuses its vote to a member it has
 // not heard of yet. If the leader fails right after it replaced a member, and
 // before the third node learned of it, there is no leader until that one is
