@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
+	"github.com/zestor-dev/zestor/store"
 )
 
 // flaky is a log and vote store whose disk can be made to fail.
@@ -468,6 +469,26 @@ func TestHalfBootstrap(t *testing.T) {
 	c.leader()
 }
 
+func TestMemberChangeErrors(t *testing.T) {
+	c := newSim(t, 3, none(), Config{Heartbeat: time.Second})
+	li, l := c.leader()
+	c.net.isolate(raft.ServerAddress(addr(li)))
+	ctx := ctxT(t, 50*time.Millisecond)
+	if err := l.RemovePeer(ctx, addr((li+1)%3)); !errors.Is(err, ErrUncertain) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("RemovePeer without a majority: %v", err)
+	}
+	c.net.heal()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.AddPeer(context.Background(), "x", "x"); !errors.Is(err, store.ErrClosed) {
+		t.Errorf("AddPeer after Close: %v", err)
+	}
+	if err := l.RemovePeer(context.Background(), "x"); !errors.Is(err, store.ErrClosed) {
+		t.Errorf("RemovePeer after Close: %v", err)
+	}
+}
+
 func TestAddAndRemovePeer(t *testing.T) {
 	c := newSim(t, 3, none(), Config{})
 	ctx := ctxT(t, 20*time.Second)
@@ -504,11 +525,8 @@ func TestAddAndRemovePeer(t *testing.T) {
 	gone := (li + 1) % 3
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := l.RemovePeer(cancelled, "nobody"); !errors.Is(err, ErrUncertain) || !errors.Is(err, context.Canceled) {
-		// Raft may answer first. Nobody was removed either way.
-		if err != nil {
-			t.Errorf("RemovePeer = %v, want ErrUncertain and context.Canceled", err)
-		}
+	if err := l.RemovePeer(cancelled, addr(gone)); err != context.Canceled { // it did not start
+		t.Errorf("RemovePeer: %v", err)
 	}
 	if err := l.RemovePeer(ctx, addr(gone)); err != nil {
 		t.Fatal(err)

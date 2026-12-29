@@ -28,6 +28,7 @@ type proxy struct {
 	cut     bool          // no new connections
 	stall   bool          // nothing arrives, no connection ends
 	delay   time.Duration // per chunk
+	rate    int           // bytes per second and connection, if set
 	reset   float64       // chance per chunk
 	corrupt float64       // chance per chunk
 	split   bool          // into small chunks
@@ -61,7 +62,7 @@ func newProxy(t testing.TB, to string) *proxy {
 func (p *proxy) set(f func()) { p.mu.Lock(); f(); p.mu.Unlock() }
 
 func (p *proxy) heal() {
-	p.set(func() { p.cut, p.stall, p.delay, p.reset, p.corrupt, p.split = false, false, 0, 0, 0, false })
+	p.set(func() { p.cut, p.stall, p.delay, p.rate, p.reset, p.corrupt, p.split = false, false, 0, 0, 0, 0, false })
 }
 
 // silence makes the connections there are carry nothing any more, without an
@@ -85,7 +86,7 @@ func (p *proxy) drop() {
 
 func (p *proxy) serve(a net.Conn) {
 	p.mu.Lock()
-	cut := p.cut
+	cut, slow := p.cut, p.rate > 0
 	p.mu.Unlock()
 	if cut {
 		_ = a.Close()
@@ -95,6 +96,9 @@ func (p *proxy) serve(a net.Conn) {
 	if err != nil {
 		_ = a.Close()
 		return
+	}
+	if slow { // or the buffers hide it
+		_ = a.(*net.TCPConn).SetReadBuffer(64 << 10)
 	}
 	l := &link{a: a, b: b}
 	p.set(func() { p.conns[l] = struct{}{} })
@@ -138,10 +142,13 @@ func (p *proxy) pump(l *link, from, to net.Conn) {
 			time.Sleep(5 * time.Millisecond)
 		}
 		p.mu.Lock()
-		d, reset, corrupt := p.delay, rand.Float64() < p.reset, rand.Float64() < p.corrupt
+		d, rate, reset, corrupt := p.delay, p.rate, rand.Float64() < p.reset, rand.Float64() < p.corrupt
 		p.mu.Unlock()
 		if d > 0 {
 			time.Sleep(rand.N(d))
+		}
+		if rate > 0 {
+			time.Sleep(time.Duration(n) * time.Second / time.Duration(rate))
 		}
 		if n > 0 && corrupt {
 			buf[rand.IntN(n)] ^= 1 << rand.IntN(8)
@@ -195,6 +202,46 @@ func newTCP(t *testing.T, n int, tc *tls.Config, cfg Config, o store.StoreOption
 	return c, ps
 }
 
+// A follower behind a slow link has to catch up, however much it missed and
+// however large the entries are. Raft would send 64 entries at once and give up
+// after 10 seconds, here one, over and over.
+func TestSlowLink(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		entries, size, bps int
+	}{
+		{"many", 24, 1, 4 << 20},
+		{"large", 1, 16, 2 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := ctxT(t, 40*time.Second)
+			c, ps := newTCP(t, 3, nil, Config{Heartbeat: time.Second, MaxEntry: 32 << 20, wait: time.Second}, none())
+			_, l := c.leader()
+			fi, f := c.follower()
+			ps[fi].set(func() { ps[fi].cut = true })
+			for n := 1; n > 0; time.Sleep(10 * time.Millisecond) { // some may just be starting
+				ps[fi].drop()
+				ps[fi].set(func() { n = len(ps[fi].conns) })
+			}
+			for i := range tc.entries {
+				if err := l.SetMany(ctx, fmt.Sprint("k", i), sized(tc.size)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ps[fi].set(func() { ps[fi].cut, ps[fi].rate = false, tc.bps })
+			want, start := l.applied(), time.Now()
+			for f.applied() < want {
+				if ctx.Err() != nil {
+					t.Fatalf("stuck: entry %d of %d after %v", f.applied(), want, time.Since(start))
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Logf("caught up in %v", time.Since(start))
+		})
+	}
+}
+
 // The whole chaos test again, with nothing simulated but the bad network.
 func TestChaosTCP(t *testing.T) {
 	for run := range *chaosRuns {
@@ -207,6 +254,9 @@ func TestChaosTCP(t *testing.T) {
 			}
 			cfg, o := chaosConfig(t, run)
 			cfg.Heartbeat = 200 * time.Millisecond
+			if cfg.most > 0 { // there are large values here
+				cfg.most = 2 << 20
+			}
 			c, ps := newTCP(t, n, tc, cfg, o)
 			one := func() *proxy { return ps[rand.IntN(n)] }
 			lasting := func(f func(p *proxy)) fault {
@@ -225,6 +275,7 @@ func TestChaosTCP(t *testing.T) {
 				},
 				"stall":   lasting(func(p *proxy) { p.stall = true }),
 				"delay":   lasting(func(p *proxy) { p.delay = rand.N(30*time.Millisecond) + 1 }),
+				"slow":    lasting(func(p *proxy) { p.rate = 256<<10 + rand.IntN(4<<20) }),
 				"resets":  lasting(func(p *proxy) { p.reset = 0.05 }),
 				"silence": func(int, *Store[V]) { one().silence() },
 				"split":   lasting(func(p *proxy) { p.split = true }),

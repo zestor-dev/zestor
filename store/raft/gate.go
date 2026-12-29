@@ -17,6 +17,10 @@ import (
 // the raft paper does: such a snapshot is acknowledged without being installed,
 // and entries this node no longer keeps are taken as matching. They do match:
 // what is applied is committed, and every leader has all committed entries.
+//
+// On the way out, it limits the size of a request: the library sends up to 64
+// entries at once, however large, and all of them again if the connection
+// breaks. Not by much, as it also reads all 64 again for the next request.
 
 type transport interface {
 	raft.Transport
@@ -26,6 +30,7 @@ type transport interface {
 
 type gate struct {
 	transport
+	most int // bytes of entries in one request, unless a single one is larger
 	logs *logStore
 	out  chan raft.RPC
 	done chan struct{}
@@ -33,6 +38,25 @@ type gate struct {
 
 func newGate(t transport, logs *logStore) *gate {
 	return &gate{transport: t, logs: logs, out: make(chan raft.RPC), done: make(chan struct{})}
+}
+
+// AppendEntries implements raft.Transport. It takes entries that do not fit out
+// of q, where the library looks up what was sent; it sends the rest next.
+func (g *gate) AppendEntries(id raft.ServerID, to raft.ServerAddress, q *raft.AppendEntriesRequest, a *raft.AppendEntriesResponse) error {
+	size := 0
+	for i, l := range q.Entries {
+		if size += len(l.Data) + len(l.Extensions); i > 0 && size > g.most {
+			clear(q.Entries[i:]) // they may be large
+			q.Entries = q.Entries[:i]
+			break
+		}
+	}
+	if n := len(q.Entries); n > 0 {
+		// The library commits up to this index whatever the follower has there,
+		// be it an entry this request did not replace.
+		q.LeaderCommitIndex = min(q.LeaderCommitIndex, q.Entries[n-1].Index)
+	}
+	return g.transport.AppendEntries(id, to, q, a)
 }
 
 // Consumer implements raft.Transport.

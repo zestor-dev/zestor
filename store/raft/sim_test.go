@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -379,7 +380,7 @@ func (c *simCluster[T]) converge() map[string]map[string][]byte {
 		want := l.state()
 		same := true
 		for i, s := range c.all() {
-			if got := s.state(); fmt.Sprint(got) != fmt.Sprint(want) {
+			if got := s.state(); !reflect.DeepEqual(got, want) {
 				same = false
 				last = fmt.Sprintf("node %d (err %v) has %d kinds, the leader %d", i, s.Err(), len(got), len(want))
 			}

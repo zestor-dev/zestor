@@ -29,7 +29,7 @@ go run ./examples/processes
 ## Tests
 
 ```sh
-go test ./...                                        # about two minutes
+go test ./...                                        # about three minutes
 go test -run 'Chaos|Kill' -chaos 1m -chaosruns 8 .   # longer random faults
 go test -run xxx -fuzz FuzzOperations .              # or another Fuzz function
 MEASURE=1 go test -v -run Measure .                  # failover and memory

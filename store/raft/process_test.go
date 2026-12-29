@@ -127,6 +127,15 @@ func node(cfg string) {
 					say(line{Ev: "read", N: v.N, Term: uint64(at)})
 				}
 			}
+			// So must one of an Update that changes nothing.
+			at, n := time.Now().UnixNano(), 0
+			if s.Update(bg, func(tx store.Tx[V]) error {
+				v, _, err := tx.Get("k", "n")
+				n = v.N
+				return err
+			}) == nil {
+				say(line{Ev: "read", N: n, Term: uint64(at)})
+			}
 			time.Sleep(time.Millisecond)
 		}
 	}()

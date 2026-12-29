@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
@@ -42,6 +43,10 @@ type Config struct {
 	// sent and stored whole, and one that takes too long costs the leader its
 	// followers. The same on every node. Default 8 MiB.
 	MaxEntry int
+
+	// Changed by tests.
+	wait time.Duration // for raft's calls; default 10s
+	most int           // see gate; default 16 MiB
 }
 
 func (c Config) raft() *raft.Config {
@@ -125,8 +130,11 @@ func Open[T any](c Config, o store.StoreOptions[T]) (_ *Store[T], err error) {
 	}
 	m := newMux(ln, c.TLS, fullAddr(addr, ident))
 	m.patience = max(m.patience, 2*c.Heartbeat)
+	if c.wait == 0 {
+		c.wait = 10 * time.Second
+	}
 	trans := raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
-		Stream: m, MaxPool: 3, Timeout: 10 * time.Second,
+		Stream: m, MaxPool: 3, Timeout: c.wait,
 		Logger: hclog.New(&hclog.LoggerOptions{Name: "raft-net", Output: out}),
 		// Never more than one. Pipelining (v1.8.0) can block for ever when a
 		// follower refuses entries while the next ones are on their way: it
@@ -148,6 +156,9 @@ func open[T any](c Config, o store.StoreOptions[T], logs raft.LogStore, stable r
 		stop:     func(err error) { _ = s.fail(err) },
 	}
 	g := newGate(tr, own)
+	if g.most = c.most; g.most == 0 {
+		g.most = 16 << 20
+	}
 	s.closers = append([]func() error{g.close}, closers...)
 	s.id, s.addr, s.peerHosts, s.net = c.ID, tr.LocalAddr(), maps.Clone(c.Peers), net
 	if s.maxEntry = c.MaxEntry; s.maxEntry <= 0 {
@@ -216,8 +227,8 @@ func (s *Store[T]) stopLeading() {
 func (s *Store[T]) endLead() {
 	if s.lead != nil {
 		s.lead.cancel()
-		for _, cancel := range s.lead.given {
-			cancel()
+		for _, g := range s.lead.given {
+			g.cancel()
 		}
 	}
 	s.lead = nil
@@ -269,7 +280,7 @@ func (s *Store[T]) greet(ctx context.Context) {
 				lctx, cancel := context.WithCancel(context.Background())
 				s.lead = &leadership{
 					term: res.term, ctx: lctx, cancel: cancel,
-					given: map[context.Context]context.CancelFunc{},
+					given: map[any]lead{},
 				}
 				s.leadChanged()
 				l := s.lead
@@ -374,16 +385,24 @@ func (s *Store[T]) Lead(ctx context.Context) (context.Context, error) {
 }
 
 // give derives a context from ctx that endLead ends before it returns, so that
-// it has ended when TransferLeadership hands over. Called with mu held.
+// it has ended when TransferLeadership hands over. The same ctx gets the same
+// one, so that calling Lead often costs nothing. Called with mu held.
 func (s *Store[T]) give(ctx context.Context, l *leadership) context.Context {
-	lead, cancel := context.WithCancel(ctx)
-	l.given[lead] = cancel
-	context.AfterFunc(lead, func() {
+	var key any = ctx
+	if !reflect.ValueOf(ctx).Comparable() { // someone's own type
+		key = new(byte)
+	}
+	if g, ok := l.given[key]; ok {
+		return g.ctx
+	}
+	own, cancel := context.WithCancel(ctx)
+	l.given[key] = lead{own, cancel}
+	context.AfterFunc(own, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		delete(l.given, lead)
+		delete(l.given, key)
 	})
-	return lead
+	return own
 }
 
 // Leader returns the ID of the leader, or "" if this node knows of none.
@@ -509,6 +528,10 @@ func (s *Store[T]) TransferLeadership(ctx context.Context) error {
 // RemovePeer takes a member out of the cluster. Also remove it from Peers on
 // every node, or it comes back when it starts with an empty Dir.
 func (s *Store[T]) RemovePeer(ctx context.Context, id string) error {
+	if err := s.enter(ctx); err != nil {
+		return err
+	}
+	s.life.RUnlock() // Close does not wait for this
 	if s.leading() == nil {
 		return s.notLeader()
 	}
@@ -518,5 +541,9 @@ func (s *Store[T]) RemovePeer(ctx context.Context, id string) error {
 // AddPeer adds the node at addr, a host:port, which must be running. It is not
 // needed for a node in Peers.
 func (s *Store[T]) AddPeer(ctx context.Context, id, addr string) error {
+	if err := s.enter(ctx); err != nil {
+		return err
+	}
+	s.life.RUnlock() // Close does not wait for this
 	return s.admit(ctx, id, addr)
 }

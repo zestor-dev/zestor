@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/anishathalye/porcupine"
 	"github.com/hashicorp/raft"
+	"github.com/zestor-dev/zestor/codec"
 	"github.com/zestor-dev/zestor/store"
 )
 
@@ -60,7 +62,7 @@ var model = porcupine.NondeterministicModel{
 		s, i, o := state.(reg), input.(in), output.(out)
 		next, match := s, false
 		switch i.op {
-		case "get":
+		case "get", "same", "refuse":
 			match = o.ok == s.ok && (!s.ok || o.n == s.n)
 		case "set":
 			next = reg{i.n, true}
@@ -92,6 +94,24 @@ var model = porcupine.NondeterministicModel{
 	DescribeOperation: func(i, o any) string { return fmt.Sprintf("%+v -> %+v", i, o) },
 }
 
+// picky cannot decode everything it encodes.
+type picky struct{ codec.JSON }
+
+func (c *picky) Unmarshal(b []byte, v any) error {
+	if err := c.JSON.Unmarshal(b, v); err != nil {
+		return err
+	}
+	if v, ok := v.(*V); ok && v.Name == "bad" {
+		return errPicky
+	}
+	return nil
+}
+
+var (
+	errPicky  = errors.New("cannot decode this")
+	errRefuse = errors.New("refused")
+)
+
 type term struct {
 	node       int
 	start, end time.Time
@@ -100,7 +120,10 @@ type term struct {
 // chaosConfig keeps little of the log, so that snapshots are needed all the
 // time. After the first two runs the settings are random.
 func chaosConfig(t *testing.T, run int) (Config, store.StoreOptions[V]) {
-	c, o := Config{Heartbeat: 100 * time.Millisecond, SnapshotThreshold: 200, SnapshotInterval: 50 * time.Millisecond, TrailingLogs: 50}, none()
+	c, o := Config{Codec: &picky{}, Heartbeat: 100 * time.Millisecond, SnapshotThreshold: 200, SnapshotInterval: 50 * time.Millisecond, TrailingLogs: 50}, none()
+	if run%2 == 1 {
+		c.most = 100 // a few entries per request
+	}
 	if run >= 2 {
 		c.SnapshotThreshold = []uint64{1, 20, 200, 2000}[rand.IntN(4)]
 		c.TrailingLogs = []uint64{1, 5, 50, 500, 5000}[rand.IntN(5)]
@@ -109,7 +132,7 @@ func chaosConfig(t *testing.T, run int) (Config, store.StoreOptions[V]) {
 			o.CompareFn = func(a, b V) bool { return a == b }
 		}
 	}
-	t.Logf("snapshot after %d entries, looking every %v, %d kept, compare %v", c.SnapshotThreshold, c.SnapshotInterval, c.TrailingLogs, o.CompareFn != nil)
+	t.Logf("snapshot after %d entries, looking every %v, %d kept, requests of %d, compare %v", c.SnapshotThreshold, c.SnapshotInterval, c.TrailingLogs, c.most, o.CompareFn != nil)
 	return c, o
 }
 
@@ -283,7 +306,7 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 	var wg, load sync.WaitGroup
 	var hmu sync.Mutex
 	var hist []porcupine.Operation
-	var okOps, unknown, refused, sums, moves, unsure atomic.Int64
+	var okOps, unknown, refused, sums, moves, unsure, bad, big atomic.Int64
 	t0 := time.Now()
 
 	for id := range 6 {
@@ -305,7 +328,7 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 						}
 					}
 				}
-				i := in{op: []string{"get", "get", "set", "del", "incr", "incr"}[rand.IntN(6)], key: fmt.Sprint(rand.IntN(8)), n: rand.IntN(5)}
+				i := in{op: []string{"get", "get", "set", "del", "incr", "incr", "same", "refuse", "bad"}[rand.IntN(9)], key: fmt.Sprint(rand.IntN(8)), n: rand.IntN(5)}
 				ctx, cancel := bg, context.CancelFunc(func() {})
 				if rand.IntN(3) == 0 {
 					ctx, cancel = context.WithTimeout(bg, rand.N(30*time.Millisecond))
@@ -334,10 +357,29 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 					o.ok = err == nil
 					if errors.Is(err, store.ErrKeyNotFound) {
 						err = nil
-						// Read from local state: only as fresh as leadership was.
-						if s.Sync(ctx) != nil {
-							err = context.Canceled
+					}
+				case "same", "refuse": // what these read has to be the latest, too
+					err = s.Update(ctx, func(tx store.Tx[V]) error {
+						v, ok, err := tx.Get("reg", i.key)
+						if o.n, o.ok = v.N, ok; err == nil && i.op == "refuse" {
+							err = errRefuse
 						}
+						return err
+					})
+					if errors.Is(err, errRefuse) {
+						err = nil
+					}
+				case "bad": // would stop every node
+					_, err = s.Set(ctx, "reg", i.key, V{Name: "bad"})
+					if errors.Is(err, errPicky) {
+						bad.Add(1)
+						cancel()
+						continue
+					}
+					if err == nil || errors.Is(err, ErrUncertain) {
+						t.Errorf("a value that does not decode was written: %v", err)
+						cancel()
+						return
 					}
 				}
 				ret := time.Since(t0)
@@ -429,6 +471,25 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 				if sum != accounts*100 {
 					t.Errorf("node %d shows a total of %d: %v", i, sum, m)
 					return
+				}
+			}
+		})
+	}
+	if c.boot != nil { // large values, that take a while over a bad network
+		load.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(rand.N(300 * time.Millisecond)):
+				}
+				if _, s := c.leaderWithin(50 * time.Millisecond); s != nil {
+					v := V{Name: strings.Repeat("x", 100_000+rand.IntN(1_400_000)), N: rand.Int()}
+					ctx, cancel := context.WithTimeout(bg, 3*time.Second)
+					if _, err := s.Set(ctx, "big", fmt.Sprint(rand.IntN(3)), v); err == nil {
+						big.Add(1)
+					}
+					cancel()
 				}
 			}
 		})
@@ -601,8 +662,8 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 	}
 	checking := time.Now()
 	res, _ := porcupine.CheckOperationsVerbose(model.ToModel(), hist, 40*time.Second)
-	t.Logf("%d ops ok, %d unknown, %d refused; %d transfers, %d totals; %d terms; faults %v; slowest recovery %v; load ended in %v, settled in %v; check %v in %v",
-		okOps.Load(), unknown.Load(), refused.Load(), moves.Load(), sums.Load(), len(terms), count, worst, idle, settled, res, time.Since(checking))
+	t.Logf("%d ops ok, %d unknown, %d refused; %d transfers, %d totals; %d bad, %d large; %d terms; faults %v; slowest recovery %v; load ended in %v, settled in %v; check %v in %v",
+		okOps.Load(), unknown.Load(), refused.Load(), moves.Load(), sums.Load(), bad.Load(), big.Load(), len(terms), count, worst, idle, settled, res, time.Since(checking))
 	if res != porcupine.Ok {
 		t.Errorf("history is not linearizable: %v", res)
 	}

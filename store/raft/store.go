@@ -105,7 +105,13 @@ type leadership struct {
 	term   uint64
 	ctx    context.Context
 	cancel context.CancelFunc
-	given  map[context.Context]context.CancelFunc // what Lead returned; guarded by mu
+	given  map[any]lead // by the ctx passed to Lead; guarded by mu
+}
+
+// lead is what Lead returned for one ctx.
+type lead struct {
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 type result[T any] struct {
@@ -424,7 +430,16 @@ func (s *Store[T]) prepare(kind string, v T) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return s.codec.Marshal(v)
+	raw, err := s.codec.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	// Every node has to decode it, and stops if it cannot.
+	var back T
+	if err := s.codec.Unmarshal(raw, &back); err != nil {
+		return nil, fmt.Errorf("raft: a value of %q does not decode again: %w", kind, err)
+	}
+	return raw, nil
 }
 
 func (s *Store[T]) write(ctx context.Context, ops ...op) result[T] {
@@ -577,6 +592,9 @@ func (b reads[T]) Same(prev, next txn.Entry[T]) (bool, error) {
 
 // Update implements store.Updater. fn runs on the leader; the other nodes get
 // only what it wrote.
+//
+// If fn fails, or changes nothing, a majority still has to confirm that this
+// node leads: what fn read may be out of date otherwise.
 func (s *Store[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) error) error {
 	if err := s.enter(ctx); err != nil {
 		return err
@@ -599,7 +617,7 @@ func (s *Store[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) error) er
 	tx := txn.New[T](reads[T]{s})
 	defer tx.End()
 	if err := fn(tx); err != nil {
-		return err
+		return cmp.Or(s.still(ctx, l), err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -609,7 +627,7 @@ func (s *Store[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) error) er
 		return err
 	}
 	if len(changes) == 0 {
-		return nil
+		return s.still(ctx, l)
 	}
 	c := command{Term: l.term, Ops: make([]op, 0, len(changes))}
 	for _, ch := range changes {
@@ -623,6 +641,18 @@ func (s *Store[T]) Update(ctx context.Context, fn func(tx store.Tx[T]) error) er
 	}
 	handedOver = true
 	return s.propose(ctx, c, release).err
+}
+
+// still returns nil if a majority confirms that l, and with it what was read
+// under it, is current.
+func (s *Store[T]) still(ctx context.Context, l *leadership) error {
+	if _, err := s.confirm(ctx); err != nil {
+		return err
+	}
+	if s.leading() != l {
+		return s.notLeader()
+	}
+	return nil
 }
 
 func (s *Store[T]) shutdown() error {

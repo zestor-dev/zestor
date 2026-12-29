@@ -308,6 +308,20 @@ func TestLeadContext(t *testing.T) {
 	if _, err := l.Lead(ctx); !errors.Is(err, context.Canceled) {
 		t.Errorf("Lead on the leader with an ended ctx: %v", err)
 	}
+	for range 100 { // polling does not pile up
+		if again, err := l.Lead(bg); err != nil || again != other {
+			t.Fatal("another context for the same ctx: ", err)
+		}
+	}
+	brief, end := context.WithCancel(bg)
+	odd := struct { // cannot be the key of a map
+		context.Context
+		_ []int
+	}{Context: brief}
+	if own, err := l.Lead(odd); err != nil || own.Err() != nil {
+		t.Fatal(err)
+	}
+	end()
 	given := func() int {
 		l.mu.Lock()
 		defer l.mu.Unlock()
@@ -603,6 +617,135 @@ func TestNodeThatCannotApplyStops(t *testing.T) {
 	}
 }
 
+// JSON encodes what an interface holds, and cannot decode it. Such a value must
+// not get into the log: it would stop every node, and again at every start.
+func TestValueThatDoesNotDecode(t *testing.T) {
+	type S struct{ S fmt.Stringer }
+	bad, good := S{time.Second}, S{}
+	ctx := ctxT(t, 10*time.Second)
+	for _, compare := range []store.CompareFunc[S]{nil, func(a, b S) bool { return a == b }} {
+		c := newSim(t, 3, store.StoreOptions[S]{CompareFn: compare}, Config{})
+		_, l := c.leader()
+		if _, err := l.Set(ctx, "k", "a", good); err != nil {
+			t.Fatal(err)
+		}
+		_, set := l.Set(ctx, "k", "a", bad)
+		_, setFn := l.SetFn(ctx, "k", "a", func(S) (S, error) { return bad, nil })
+		for name, err := range map[string]error{
+			"Set": set, "SetFn": setFn,
+			"SetMany": l.SetMany(ctx, "k", map[string]S{"a": good, "b": bad}),
+			"Update": l.Update(ctx, func(tx store.Tx[S]) error {
+				_, err := tx.Set("k", "b", bad)
+				return err
+			}),
+		} {
+			if err == nil || errors.Is(err, ErrUncertain) || errors.Is(err, ErrNotLeader) {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		if _, err := l.Set(ctx, "k", "c", good); err != nil {
+			t.Fatalf("the next write: %v", err)
+		}
+		c.converge()
+		for _, s := range c.all() {
+			if m, err := s.List(ctx, "k"); err != nil || len(m) != 2 || s.Err() != nil {
+				t.Errorf("%v, %v, %v", m, err, s.Err())
+			}
+		}
+	}
+}
+
+type panicky struct{ codec.JSON }
+
+func (c *panicky) Unmarshal(b []byte, v any) error {
+	if bytes.Contains(b, []byte("boom")) {
+		panic("boom")
+	}
+	return c.JSON.Unmarshal(b, v)
+}
+
+// A codec that panics on a value does so in the call that writes it, and not on
+// every node. The store goes on, with nothing left locked.
+func TestCodecThatPanics(t *testing.T) {
+	c := newSim(t, 3, none(), Config{Codec: &panicky{}})
+	_, l := c.leader()
+	ctx := ctxT(t, 10*time.Second)
+	bad := V{Name: "boom"}
+	for name, call := range map[string]func(){
+		"Set":     func() { _, _ = l.Set(ctx, "k", "a", bad) },
+		"SetMany": func() { _ = l.SetMany(ctx, "k", map[string]V{"a": bad}) },
+		"Update": func() {
+			_ = l.Update(ctx, func(tx store.Tx[V]) error { _, err := tx.Set("k", "a", bad); return err })
+		},
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s did not panic", name)
+				}
+			}()
+			call()
+		}()
+		if err := l.Update(ctx, func(tx store.Tx[V]) error { _, err := tx.Set("k", name, V{N: 1}); return err }); err != nil {
+			t.Fatalf("after %s: %v", name, err)
+		}
+	}
+	if m := c.converge(); len(m["k"]) != 3 {
+		t.Errorf("%v", m)
+	}
+}
+
+// Many callers of Lead, some with a ctx in common and some that give up, while
+// leadership moves. None may keep a context that outlives the leadership.
+func TestLeadFromManyCallers(t *testing.T) {
+	c := newSim(t, 3, none(), Config{})
+	bg, end := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	for i := range 60 {
+		wg.Go(func() {
+			s := c.all()[i%3]
+			for bg.Err() == nil {
+				ctx, cancel := bg, func() {}
+				if i%2 == 0 {
+					ctx, cancel = context.WithTimeout(bg, time.Duration(i)*time.Millisecond)
+				}
+				if lead, err := s.Lead(ctx); err == nil {
+					if i%4 == 1 {
+						<-lead.Done()
+					}
+				} else if ctx.Err() == nil {
+					t.Errorf("Lead: %v", err)
+				}
+				cancel()
+				time.Sleep(100 * time.Microsecond)
+			}
+		})
+	}
+	for range 15 {
+		_, l := c.leader()
+		old := l.leading()
+		if old == nil {
+			continue
+		}
+		mine, err := l.Lead(bg)
+		if err != nil || l.leading() != old {
+			continue
+		}
+		_ = l.TransferLeadership(ctxT(t, 5*time.Second))
+		if mine.Err() == nil {
+			t.Error("still leading after the transfer")
+		}
+		left := func() int { l.mu.Lock(); defer l.mu.Unlock(); return len(old.given) }
+		for stop := time.Now().Add(5 * time.Second); left() > 0; time.Sleep(time.Millisecond) {
+			if time.Now().After(stop) {
+				t.Fatalf("%d contexts left of a leadership that is over", left())
+			}
+		}
+	}
+	end()
+	wg.Wait()
+}
+
 func TestCloseLeavesNothingRunning(t *testing.T) {
 	before := runtime.NumGoroutine()
 	for range 5 {
@@ -824,6 +967,59 @@ func TestConfirmNoticesALaterLeader(t *testing.T) {
 	if _, err := l.confirm(context.Background()); !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("a wiped node confirmed a deposed leader: %v", err)
 	}
+}
+
+// An Update that changes nothing, or whose function refuses, has decided on what
+// it read. A leader that was suspended and replaced must not report that.
+func TestDeposedLeaderDecidesNothing(t *testing.T) {
+	ctx := ctxT(t, 20*time.Second)
+	same := func(v V) (V, error) { return v, nil }
+	c := newSim(t, 3, store.StoreOptions[V]{CompareFn: func(a, b V) bool { return a == b }}, Config{})
+	li, l := c.leader()
+	if _, err := l.Set(ctx, "k", "a", V{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	refuse := errors.New("refused")
+	calls := map[string]func() error{
+		"Set":     func() error { _, err := l.Set(ctx, "k", "a", V{N: 1}); return err },
+		"SetMany": func() error { return l.SetMany(ctx, "k", map[string]V{"a": {N: 1}}) },
+		"SetFn":   func() error { _, err := l.SetFn(ctx, "k", "a", same); return err },
+		"Update":  func() error { return l.Update(ctx, func(store.Tx[V]) error { return nil }) },
+	}
+	refused := func() error { return l.Update(ctx, func(store.Tx[V]) error { return refuse }) }
+	missing := func() error { _, err := l.SetFn(ctx, "k", "none", same); return err }
+	for name, call := range calls {
+		if err := call(); err != nil {
+			t.Errorf("%s while leading: %v", name, err)
+		}
+	}
+	if err := refused(); err != refuse {
+		t.Errorf("refused while leading: %v", err)
+	}
+	if err := missing(); !errors.Is(err, store.ErrKeyNotFound) {
+		t.Errorf("missing while leading: %v", err)
+	}
+	calls["refused"], calls["missing"] = refused, missing
+
+	term := l.leading().term
+	c.net.set(func() { c.net.noRaft = raft.ServerAddress(addr(li)) })
+	_, n := c.leader()
+	for n == l {
+		time.Sleep(time.Millisecond)
+		_, n = c.leader()
+	}
+	if _, err := n.Set(ctx, "k", "a", V{N: 2}); err != nil {
+		t.Fatal(err)
+	}
+	for name, call := range calls {
+		l.mu.Lock()
+		l.lead = &leadership{term: term, ctx: ctx, cancel: func() {}}
+		l.mu.Unlock()
+		if err := call(); !errors.Is(err, ErrNotLeader) || errors.Is(err, refuse) {
+			t.Errorf("%s on a replaced leader: %v", name, err)
+		}
+	}
+	l.stopLeading()
 }
 
 // What the library would crash on: a snapshot from before the oldest entry this

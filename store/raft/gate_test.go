@@ -55,6 +55,46 @@ func TestDeletingFromTheStartKeepsOneMore(t *testing.T) {
 	}
 }
 
+type sentTo struct {
+	transport
+	q raft.AppendEntriesRequest
+}
+
+func (s *sentTo) AppendEntries(_ raft.ServerID, _ raft.ServerAddress, q *raft.AppendEntriesRequest, _ *raft.AppendEntriesResponse) error {
+	s.q = *q
+	return nil
+}
+
+func TestRequestsStaySmall(t *testing.T) {
+	for _, tc := range []struct {
+		sizes        []int
+		commit       uint64
+		n            int
+		commitsUntil uint64
+	}{
+		{nil, 9, 0, 9}, // a request without entries tells how far it is
+		{[]int{10, 10, 10}, 9, 3, 7},
+		{[]int{50, 50, 1}, 9, 2, 6},
+		{[]int{50, 51, 1}, 5, 1, 5},
+		{[]int{500, 1}, 9, 1, 5}, // one always goes
+		{[]int{500}, 2, 1, 2},
+	} {
+		to := &sentTo{}
+		g := newGate(to, nil)
+		g.most = 100
+		q := &raft.AppendEntriesRequest{PrevLogEntry: 4, LeaderCommitIndex: tc.commit}
+		for i, n := range tc.sizes {
+			q.Entries = append(q.Entries, &raft.Log{Index: uint64(5 + i), Data: make([]byte, n)})
+		}
+		if err := g.AppendEntries("", "", q, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(to.q.Entries) != tc.n || len(q.Entries) != tc.n || to.q.LeaderCommitIndex != tc.commitsUntil {
+			t.Errorf("%v: sent %d, kept %d, commit %d", tc.sizes, len(to.q.Entries), len(q.Entries), to.q.LeaderCommitIndex)
+		}
+	}
+}
+
 func TestSkipDeleted(t *testing.T) {
 	request := func(prev uint64, n int, commit uint64) *raft.AppendEntriesRequest {
 		q := &raft.AppendEntriesRequest{PrevLogEntry: prev, PrevLogTerm: 9, LeaderCommitIndex: commit}
@@ -196,6 +236,35 @@ func TestOneTimeoutEndsTheIdleConnections(t *testing.T) {
 	}
 	if len(m.raft) != 0 {
 		t.Errorf("%d connections remembered", len(m.raft))
+	}
+}
+
+// A large request may take long, but not if nothing of it gets through.
+func TestStuckRequest(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newMux(ln, nil, "x")
+	defer m.Close()
+	quiet, err := net.Listen("tcp", "127.0.0.1:0") // nobody reads what it gets
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer quiet.Close()
+	c, err := m.Dial(raft.ServerAddress(quiet.Addr().String()+"#a"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(time.Hour)) // what raft allows
+	start := time.Now()
+	if _, err := c.Write(make([]byte, 64<<20)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Write: %v", err)
+	}
+	if d := time.Since(start); d > callTimeout+3*time.Second {
+		t.Errorf("gave up after %v", d)
 	}
 }
 

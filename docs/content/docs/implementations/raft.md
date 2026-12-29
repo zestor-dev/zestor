@@ -69,7 +69,7 @@ if err := s.Sync(ctx); err != nil {
 job, ok, err := s.Get(ctx, "jobs", "backup")
 ```
 
-`Update` and `SetFn` run your function on the leader only, and one at a time. The other nodes receive the resulting values.
+`Update` and `SetFn` run your function on the leader only, and one at a time. The other nodes receive the resulting values. If your function returns an error or changes nothing, the leader first confirms with a majority that it still leads, and returns `ErrNotLeader` if it does not: what your function read may be out of date.
 
 ## Leading
 
@@ -100,6 +100,8 @@ A timeout on the context you pass to `Lead` limits the work too, not only the wa
 
 A leader that fails is usually replaced within 1 to 3 seconds. `Heartbeat`, 1 second by default, sets the pace: a shorter one reacts faster, and mistakes a slow network for a failure sooner.
 
+The nodes need a link of at least 2 Mbit/s between them. On a slower one, a node that has to receive a large write may never catch up.
+
 If the network drops open connections without a sign, as a restarted firewall can, writes or some nodes can stall for a few seconds before new connections are used.
 
 A node that lost its `Dir` comes back by itself: it has no vote until the leader has replaced its old entry, and then receives the data. This needs a majority of nodes that still have theirs. If a majority lost their data, the cluster stops instead of starting again empty, because acknowledged writes may be missing. To start over, stop all nodes and delete every `Dir`.
@@ -125,5 +127,5 @@ Anything that can connect to the port can take part in the cluster. Unless the n
 
 - A write is unchanged when its encoding equals the stored one, as with [sqlite](../sqlite/). With a `CompareFn`, the leader decides.
 - Validators run on the leader only.
-- Values pass through `Codec`, JSON by default. The other nodes hold the decoded value.
+- Values pass through `Codec`, JSON by default. The other nodes hold the decoded value. A value that `Codec` can encode but not decode again, such as a non-nil interface in JSON, is refused.
 - A node that was away and receives a snapshot sends its watchers the difference as one batch. Use `WithCoalescing` or a large buffer if they must not overflow.

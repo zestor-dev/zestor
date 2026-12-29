@@ -364,7 +364,10 @@ type idleConn struct {
 const (
 	maxIdle     = 4 // per host
 	idleTimeout = 30 * time.Second
-	slowest     = 1 << 20                // bytes per second, for a request of raft and its reply
+	slowLink    = 256 << 10              // bytes per second
+	slowDisk    = 1 << 20                // the same, for a node to handle what it received
+	sendBuffer  = 256 << 10              // of a connection of raft; the system may double it
+	chunk       = 64 << 10               // has to be sent within callTimeout
 	keptTimeout = 500 * time.Millisecond // for an answer on a kept connection
 
 	kindRaft    = 'R'
@@ -518,6 +521,13 @@ func (m *mux) Dial(a raft.ServerAddress, timeout time.Duration) (net.Conn, error
 	if err != nil {
 		return nil, err
 	}
+	raw := c
+	if t, ok := c.(*tls.Conn); ok {
+		raw = t.NetConn()
+	}
+	if t, ok := raw.(*net.TCPConn); ok { // so that what was written is not far from sent
+		_ = t.SetWriteBuffer(sendBuffer)
+	}
 	_ = c.SetWriteDeadline(time.Now().Add(timeout))
 	if err := writeFrame(c, []byte{kindRaft}, []byte(a)); err != nil {
 		_ = c.Close()
@@ -532,31 +542,36 @@ func (m *mux) Dial(a raft.ServerAddress, timeout time.Duration) (net.Conn, error
 
 // raftConn is a connection that raft opened. It carries one request at a time.
 //
-// Raft waits 10 seconds for any reply. If the network has dropped a connection
-// without a sign, nothing is written for as long, and raft keeps several, which
-// it would try one after the other. So the wait depends on how much was sent,
-// and the first connection to time out ends the unused ones to the same node.
+// Raft allows 10 seconds for a request and its reply. That is too short for a
+// large one on a slow link, which raft would then repeat for ever. And it is
+// long if the network has dropped a connection without a sign: nothing is
+// written meanwhile, and raft keeps several, which it would try one after the
+// other. So raft's limit is not used. A request may take as long as it makes
+// progress, the wait for the reply depends on how much was sent, and the first
+// connection to time out ends the unused ones to the same node.
 type raftConn struct {
 	net.Conn
 	m    *mux
 	to   raft.ServerAddress
 	busy atomic.Bool // a request was sent, and no reply has come
 
-	limit time.Time // set by raft
-	sent  int       // bytes of the current request
-	at    time.Time // when the last of them were sent
+	sent int       // bytes of the current request
+	at   time.Time // when the last of them were sent
 }
 
-func (c *raftConn) SetDeadline(t time.Time) error {
-	c.limit = t
-	return c.Conn.SetDeadline(t)
-}
+// SetDeadline is what raft calls before a request.
+func (c *raftConn) SetDeadline(time.Time) error { return c.Conn.SetDeadline(time.Time{}) }
 
-func (c *raftConn) Write(b []byte) (int, error) {
+func (c *raftConn) Write(b []byte) (n int, err error) {
 	if !c.busy.Swap(true) {
 		c.sent = 0
 	}
-	n, err := c.Conn.Write(b)
+	for n < len(b) && err == nil {
+		var k int
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(max(c.m.patience, callTimeout)))
+		k, err = c.Conn.Write(b[n:min(n+chunk, len(b))])
+		n += k
+	}
 	c.sent, c.at = c.sent+n, time.Now()
 	c.check(err)
 	return n, err
@@ -564,10 +579,10 @@ func (c *raftConn) Write(b []byte) (int, error) {
 
 func (c *raftConn) Read(b []byte) (int, error) {
 	if c.busy.Load() {
-		d := c.at.Add(c.m.patience + time.Duration(c.sent)*time.Second/slowest)
-		if c.limit.IsZero() || d.Before(c.limit) {
-			_ = c.Conn.SetReadDeadline(d)
-		}
+		// What is still on its way, then the work of the other node, which
+		// usually stores it.
+		wait := time.Duration(min(c.sent, 2*sendBuffer))*time.Second/slowLink + time.Duration(c.sent)*time.Second/slowDisk
+		_ = c.Conn.SetReadDeadline(c.at.Add(c.m.patience + wait))
 	}
 	n, err := c.Conn.Read(b)
 	if n > 0 {
