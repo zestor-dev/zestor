@@ -4,8 +4,8 @@ go 1.26.0
 
 require (
 	github.com/jackc/pgx/v5 v5.14.0
-	github.com/zestor-dev/zestor v0.1.1
-	github.com/zestor-dev/zestor/codec v0.1.1
+	github.com/zestor-dev/zestor v0.1.2
+	github.com/zestor-dev/zestor/codec v0.1.2
 	google.golang.org/protobuf v1.36.12
 )
 
