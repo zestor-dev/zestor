@@ -48,7 +48,6 @@ type ClientConfig struct {
 // example because the connection broke. It is not sent again.
 type Client[T any] struct {
 	codec codec.Codec
-	dial  func(ctx context.Context, host string) (net.Conn, error)
 	http  *http.Client
 	opts  []remote.Option
 	first []string        // members from the configuration
