@@ -192,7 +192,7 @@ func TestOneTimeoutEndsTheIdleConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newMux(own, nil, "me")
+	m := newMux(own, nil, "me", nil)
 	defer m.Close()
 	m.patience = 100 * time.Millisecond
 	to := raft.ServerAddress(ln.Addr().String() + "#a")
@@ -246,7 +246,7 @@ func TestStuckRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newMux(ln, nil, "x")
+	m := newMux(ln, nil, "x", nil)
 	defer m.Close()
 	quiet, err := net.Listen("tcp", "127.0.0.1:0") // nobody reads what it gets
 	if err != nil {
@@ -321,7 +321,7 @@ func TestCallLeavesASilentConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newMux(ln, nil, "me")
+	m := newMux(ln, nil, "me", nil)
 	defer m.Close()
 	m.handle(func(q message) answer { return answer{ID: q.ID} })
 	p := newProxy(t, ln.Addr().String())

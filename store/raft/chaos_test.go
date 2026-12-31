@@ -212,20 +212,23 @@ func simFaults(c *simCluster[V]) map[string]fault {
 
 // watched follows one kind on one node, from the events alone.
 type watched struct {
-	node      int
+	node      int // -1 for a client
 	coalesced bool
 	mu        sync.Mutex
 	seen      map[string]V
 	events    int
 }
 
-func (w *watched) follow(t *testing.T, s *Store[V], kind string) {
+func (w *watched) follow(t *testing.T, s store.Watcher[V], kind string) {
 	opts := []store.WatchOption[V]{store.WithInitialReplay[V](), store.WithBufferSize[V](1 << 20)}
 	if w.coalesced {
 		opts = append(opts, store.WithBufferSize[V](2), store.WithCoalescing[V]())
 	}
 	ch, err := s.Watch(context.Background(), kind, opts...)
 	if err != nil {
+		if w.node < 0 {
+			t.Errorf("a client's watch: %v", err)
+		}
 		return // closed already
 	}
 	clock := 0
@@ -238,7 +241,7 @@ func (w *watched) follow(t *testing.T, s *Store[V], kind string) {
 		w.events++
 		switch e.EventType {
 		case store.EventTypeError:
-			if !errors.Is(e.Err, store.ErrClosed) {
+			if !errors.Is(e.Err, store.ErrClosed) || e.Err != store.ErrClosed && w.node < 0 {
 				t.Errorf("node %d: watch ended: %v", w.node, e.Err)
 			}
 		case store.EventTypeDelete:
@@ -349,7 +352,15 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 	var okOps, unknown, refused, sums, moves, unsure, bad, big atomic.Int64
 	t0 := time.Now()
 
-	for id := range 6 {
+	// With sockets there are also clients, which nothing but the time limit of a
+	// call may make fail.
+	workers := 6
+	var client *Client[V]
+	if c.boot != nil {
+		workers, client = 10, c.dial()
+	}
+	var clientOK, clientUnknown atomic.Int64
+	for id := range workers {
 		load.Go(func() {
 			for {
 				select {
@@ -369,8 +380,15 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 					}
 				}
 				i := in{op: []string{"get", "get", "set", "del", "incr", "incr", "same", "refuse", "bad"}[rand.IntN(9)], key: fmt.Sprintf("%d-%d", time.Since(t0)/keysFor, rand.IntN(8)), n: rand.IntN(5)}
+				var w store.Store[V] = s
+				outside := id >= 6
+				if outside {
+					w, i.op = client, []string{"get", "set", "del", "incr", "incr"}[rand.IntN(5)]
+				}
 				ctx, cancel := bg, context.CancelFunc(func() {})
-				if rand.IntN(3) == 0 {
+				if outside && rand.IntN(3) > 0 {
+					ctx, cancel = context.WithTimeout(bg, 10*time.Second)
+				} else if rand.IntN(3) == 0 {
 					ctx, cancel = context.WithTimeout(bg, rand.N(30*time.Millisecond))
 				}
 				var o out
@@ -378,22 +396,22 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 				call := time.Since(t0)
 				switch i.op {
 				case "get":
-					if !*noSync {
+					if !*noSync && !outside {
 						err = s.Sync(ctx)
 					}
 					if err == nil {
 						var v V
-						v, o.ok, err = s.Get(ctx, "reg", i.key)
+						v, o.ok, err = w.Get(ctx, "reg", i.key)
 						o.n = v.N
 					}
 				case "set":
-					o.set, err = s.Set(ctx, "reg", i.key, V{N: i.n})
+					o.set, err = w.Set(ctx, "reg", i.key, V{N: i.n})
 				case "del":
 					var v V
-					o.ok, v, err = s.Delete(ctx, "reg", i.key)
+					o.ok, v, err = w.Delete(ctx, "reg", i.key)
 					o.n = v.N
 				case "incr":
-					_, err = s.SetFn(ctx, "reg", i.key, func(v V) (V, error) { v.N++; o.n = v.N; return v, nil })
+					_, err = w.SetFn(ctx, "reg", i.key, func(v V) (V, error) { v.N++; o.n = v.N; return v, nil })
 					o.ok = err == nil
 					if errors.Is(err, store.ErrKeyNotFound) {
 						err = nil
@@ -426,6 +444,16 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 				ret := time.Since(t0)
 				prompt(t, ctx, i.op)
 				cancel()
+				if outside {
+					if err == nil {
+						clientOK.Add(1)
+					} else if errors.Is(err, ErrUncertain) {
+						clientUnknown.Add(1)
+					} else if !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("%v: a client returned %v", i, err)
+						return
+					}
+				}
 				switch {
 				case err == nil:
 					okOps.Add(1)
@@ -574,6 +602,23 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 		attend(i, s)
 	}
 
+	kinds := []string{"reg", "reg", "bank", "clock", "clock"}
+	var outside []*watched
+	if client != nil {
+		for i, kind := range kinds {
+			x := &watched{node: -1, coalesced: i == 1 || i == 4, seen: map[string]V{}}
+			outside = append(outside, x)
+			wg.Go(func() {
+				x.follow(t, client, kind)
+				client.mu.Lock()
+				defer client.mu.Unlock()
+				if !client.closed {
+					t.Errorf("a client's watch of %s ended", kind)
+				}
+			})
+		}
+	}
+
 	count := map[string]int{}
 	other := func(li int) int { return (li + 1 + rand.IntN(n-1)) % n }
 	restart := func(is ...int) {
@@ -700,6 +745,9 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 	idle := time.Since(ended)
 	final := c.converge()
 	settled := time.Since(ended)
+	defer func() {
+		t.Logf("clients: %d ops ok, %d unknown", clientOK.Load(), clientUnknown.Load())
+	}()
 	for i, s := range c.all() { // what readers see is what the encoded state says
 		for kind, m := range final {
 			vals, err := s.List(bg, kind)
@@ -707,21 +755,27 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 				t.Errorf("node %d %s: %d values, want %d (%v)", i, kind, len(vals), len(m), err)
 			}
 		}
-		for j, kind := range []string{"reg", "reg", "bank", "clock", "clock"} {
+		for j, w := range append(watches[i], outside...) {
+			kind := kinds[j%len(kinds)]
 			want, _ := s.List(bg, kind)
-			w, same := watches[i][j], false
+			same := false
 			for end := time.Now().Add(10 * time.Second); !same && time.Now().Before(end); time.Sleep(time.Millisecond) {
 				w.mu.Lock()
 				same = maps.Equal(w.seen, want)
 				w.mu.Unlock()
 			}
 			if !same {
-				t.Errorf("node %d: the watcher of %s (coalesced %v) ended with %v, the store has %v", i, kind, w.coalesced, w.seen, want)
+				t.Errorf("node %d: the watcher of %s (coalesced %v) ended with %v, the store has %v", w.node, kind, w.coalesced, w.seen, want)
 			}
 		}
 		if tick, _, _ := s.Get(bg, "clock", "c"); int64(tick.N) < 1+moves.Load() || int64(tick.N) > 1+moves.Load()+unsure.Load() {
 			t.Errorf("node %d: the clock is at %d after %d ticks and %d of unknown outcome", i, tick.N, moves.Load(), unsure.Load())
 		}
+	}
+	if client != nil {
+		_ = client.Close()
+	}
+	for _, s := range c.all() {
 		if err := s.Close(); err != nil {
 			t.Error(err)
 		}

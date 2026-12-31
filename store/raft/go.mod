@@ -3,12 +3,14 @@ module github.com/zestor-dev/zestor/store/raft
 go 1.26.0
 
 require (
+	connectrpc.com/connect v1.21.1
 	github.com/anishathalye/porcupine v1.3.1
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/hashicorp/raft v1.8.0
 	github.com/hashicorp/raft-boltdb/v2 v2.4.2
 	github.com/zestor-dev/zestor v0.1.2
 	github.com/zestor-dev/zestor/codec v0.1.2
+	github.com/zestor-dev/zestor/remote v0.1.2
 	go.etcd.io/bbolt v1.4.1
 	golang.org/x/sync v0.17.0
 )

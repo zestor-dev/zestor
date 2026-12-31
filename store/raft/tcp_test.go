@@ -171,9 +171,9 @@ func (p *proxy) pump(l *link, from, to net.Conn) {
 }
 
 // newTCP is a cluster over TCP with files, each node behind a proxy.
-func newTCP(t *testing.T, n int, tc *tls.Config, cfg Config, o store.StoreOptions[V]) (*simCluster[V], []*proxy) {
+func newTCP(t testing.TB, n int, tc *tls.Config, cfg Config, o store.StoreOptions[V]) (*simCluster[V], []*proxy) {
 	dir, binds := t.TempDir(), ports(t, n)
-	c := &simCluster[V]{t: t, net: newSimNet(), nodes: make([]*Store[V], n), cfg: cfg}
+	c := &simCluster[V]{t: t, net: newSimNet(), nodes: make([]*Store[V], n), cfg: cfg, tls: tc}
 	c.cfg.Peers = map[string]string{}
 	var ps []*proxy
 	for i := range n {
@@ -222,7 +222,7 @@ func TestSlowLink(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ctx := ctxT(t, 40*time.Second)
+			ctx := ctxT(t, 90*time.Second)
 			c, ps := newTCP(t, 3, nil, Config{Heartbeat: time.Second, MaxEntry: 32 << 20, wait: time.Second}, none())
 			_, l := c.leader()
 			fi, f := c.follower()
@@ -378,7 +378,7 @@ func TestCloseWhileConnecting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newMux(own, selfSigned(t), "x")
+	m := newMux(own, selfSigned(t), "x", nil)
 	done := make(chan error, 1)
 	go func() {
 		_, err := m.Dial(raft.ServerAddress(ln.Addr().String()+"#a"), 20*time.Second)

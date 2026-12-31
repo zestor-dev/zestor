@@ -8,6 +8,8 @@
 // The first start needs every node in Config.Peers. After that a majority is
 // enough. A node that lost its directory is replaced by the leader without
 // help, as long as the others are a majority of the members.
+//
+// Processes that are not members use the store through a Client, see Dial.
 package raft
 
 import (
@@ -72,6 +74,8 @@ type Store[T any] struct {
 	compare    store.CompareFunc[T]
 	closers    []func() error
 	hangUp     func() // ends all connections
+	// stopServing ends the connections of clients.
+	stopServing func()
 
 	// ops: plain writes hold it shared until their entry is applied, Update
 	// holds it exclusively, so what Update reads is the latest state. Without a
@@ -712,6 +716,7 @@ func (s *Store[T]) Close() error {
 	s.closed = true
 	s.cancel()
 	s.checks.Wait()
+	s.stopServing()
 	errs := []error{s.shutdown()}
 	s.wg.Wait()
 	errs = append(errs, s.backend.Close())
@@ -727,7 +732,8 @@ func newStore[T any](o store.StoreOptions[T], c codec.Codec) *Store[T] {
 	base, cancel := context.WithCancel(context.Background())
 	s := &Store[T]{
 		base: base, cancel: cancel,
-		backend: mem.(backend[T]), codec: c, validate: o.ValidateFns, compare: o.CompareFn,
+		stopServing: func() {},
+		backend:     mem.(backend[T]), codec: c, validate: o.ValidateFns, compare: o.CompareFn,
 		ops: semaphore.NewWeighted(exclusive), admitting: semaphore.NewWeighted(1),
 		raw: map[string]map[string][]byte{}, turns: map[string]chan struct{}{}, leadCh: make(chan struct{}), regreet: make(chan struct{}, 1), opened: make(chan struct{}), done: make(chan struct{}), down: make(chan struct{}),
 	}

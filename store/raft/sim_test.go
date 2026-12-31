@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -244,6 +245,7 @@ type simCluster[T any] struct {
 	net   *simNet
 	opts  store.StoreOptions[T]
 	cfg   Config
+	tls   *tls.Config
 	mu    sync.Mutex
 	nodes []*Store[T]
 	disks []*disk

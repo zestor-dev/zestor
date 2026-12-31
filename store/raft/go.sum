@@ -1,3 +1,5 @@
+connectrpc.com/connect v1.21.1 h1:h2kacdlzXpZU2OQFSv98xkjYXNUSr/ptxmGVbS/+CRM=
+connectrpc.com/connect v1.21.1/go.mod h1:fhMcVJ5w6r/yTYhnkEbW6+sIF7OZ5Ay7KYgmfebh2ek=
 github.com/anishathalye/porcupine v1.3.1 h1:fBZ4/NGNPnIDdd6xNtrNk9/GiEQ0L4FO5+scINN+t0E=
 github.com/anishathalye/porcupine v1.3.1/go.mod h1:WM0SsFjWNl2Y4BqHr/E/ll2yY1GY1jqn+W7Z/84Zoog=
 github.com/armon/go-metrics v0.4.1 h1:hR91U9KYmb6bLBYLQjyM+3j+rcd/UhE+G78SFnF8gJA=
@@ -51,6 +53,8 @@ github.com/zestor-dev/zestor v0.1.2 h1:q0uh5kuH2ndFwLUOfb/ywbOYdFxHy3yIPziUWl2IM
 github.com/zestor-dev/zestor v0.1.2/go.mod h1:JX9pc95VZj4rg1012U8OjhKA0bq6kljpjLW1pi05OBw=
 github.com/zestor-dev/zestor/codec v0.1.2 h1:mgS0VKe67yEVx3ITVqrK/gRqLErW62TjrhGOo0w9Ouc=
 github.com/zestor-dev/zestor/codec v0.1.2/go.mod h1:/KDR5YdH2ULY45bUNlmoXRJ/LHLBvhO6M3Smsj3fvJ0=
+github.com/zestor-dev/zestor/remote v0.1.2 h1:5WCkE3zLg3ven6XPnlEK6LEQxKknQim0tKMIjQdJMaM=
+github.com/zestor-dev/zestor/remote v0.1.2/go.mod h1:dz/59Mj84hEgR86I4oVik6kZRp6m1G+cOVv8PGkev7g=
 go.etcd.io/bbolt v1.4.1 h1:5mOV+HWjIPLEAlUGMsveaUvK2+byZMFOzojoi7bh7uI=
 go.etcd.io/bbolt v1.4.1/go.mod h1:c8zu2BnXWTu2XM4XcICtbGSl9cFwsXtcf9zLt2OncM8=
 go.yaml.in/yaml/v2 v2.4.5 h1:a5nxWvYi94DRl6QSLlTbLpVmutgx2qg8EVjnJtuFpwI=
