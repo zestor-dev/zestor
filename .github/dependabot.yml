@@ -9,6 +9,7 @@ updates:
       - /docs
       - /remote
       - /store/postgres
+      - /store/raft
       - /store/sqlite
       - /tools
     schedule:

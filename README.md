@@ -36,7 +36,7 @@ A generic, type-safe key-value store for Go, with watch/subscribe and in-memory,
 go get github.com/zestor-dev/zestor
 ```
 
-Besides [`store/gomap`](store/gomap/), optional backends include [`store/sqlite`](store/sqlite/) (embedded file) and [`store/postgres`](store/postgres/) (PostgreSQL with cross-process watch). [`remote`](remote/) serves any of them over the network, with a Go client that is itself a store.
+Besides [`store/gomap`](store/gomap/), optional backends include [`store/sqlite`](store/sqlite/) (embedded file), [`store/postgres`](store/postgres/) (PostgreSQL with cross-process watch), and [`store/raft`](store/raft/) (in memory, replicated over a few nodes, with leader election). [`remote`](remote/) serves any of them over the network, with a Go client that is itself a store.
 
 ## Quick Start
 

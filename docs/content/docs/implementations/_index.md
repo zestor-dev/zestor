@@ -15,6 +15,7 @@ Zestor provides multiple store implementations, all sharing the same `store.Stor
 | [gomap](gomap/) | Memory | ❌ Ephemeral | Caching, testing, high-speed access |
 | [sqlite](sqlite/) | SQLite file | ✅ Persistent | Desktop apps, CLI tools, embedded |
 | [postgres](postgres/) | PostgreSQL | ✅ Persistent | Servers, multi-instance apps, shared watch |
+| [raft](raft/) | Memory, on several nodes | ✅ Persistent | Small shared state and leader election without a database |
 | [remote](remote/) | Any of the above, in another process | Same as the served store | Sharing one store across services and languages |
 
 ## Choosing an Implementation
@@ -38,6 +39,11 @@ Zestor provides multiple store implementations, all sharing the same `store.Stor
 - A PostgreSQL server is already part of your stack
 - Multiple processes or replicas should share state and receive `Watch` notifications
 - You want multi-tenant isolation via namespaces (`ns_id`)
+
+### Use raft when:
+
+- A few instances share a small amount of state, and you do not want to run a database
+- One instance at a time should lead, and another take over when it fails
 
 ### Use remote when:
 

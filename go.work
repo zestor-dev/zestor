@@ -6,5 +6,6 @@ use (
 	./remote
 	./remote/conformance
 	./store/postgres
+	./store/raft
 	./store/sqlite
 )
