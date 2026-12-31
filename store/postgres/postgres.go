@@ -57,8 +57,9 @@ type Options struct {
 	Timeout time.Duration
 	// OutboxRetention, when set, deletes outbox rows older than this age.
 	// Rows this store has not yet consumed are kept. Zero leaves the outbox
-	// untouched. Another process that is still behind the deleted rows will
-	// miss them, so set this longer than any consumer's lag.
+	// untouched. If another process has not read the deleted rows yet, its
+	// watches end with ErrWatchOverflow, so set this longer than any consumer's
+	// lag.
 	OutboxRetention time.Duration
 }
 
@@ -396,12 +397,13 @@ func (s *storePG[T]) guardKind(ctx context.Context, kind string) (context.Contex
 }
 
 // schemaCurrentQuery is true when the tables, indexes, notify function, and
-// v2 trigger are present and the legacy trigger is gone. It reads catalogs
+// triggers are present and the legacy trigger is gone. It reads catalogs
 // only, so it does not lock zestor_kv or zestor_outbox.
 const schemaCurrentQuery = `
 SELECT
     to_regclass('zestor_kv') IS NOT NULL
     AND to_regclass('zestor_outbox') IS NOT NULL
+    AND to_regclass('zestor_outbox_pruned') IS NOT NULL
     AND EXISTS (
         SELECT 1 FROM pg_catalog.pg_indexes
         WHERE schemaname = current_schema() AND indexname = 'idx_kv_kind'
@@ -416,10 +418,12 @@ SELECT
         JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = current_schema() AND p.proname = 'zestor_notify_v2'
     )
-    AND EXISTS (
-        SELECT 1 FROM pg_catalog.pg_trigger
+    AND 3 = (
+        SELECT count(*) FROM pg_catalog.pg_trigger
         WHERE NOT tgisinternal
-          AND tgname = 'trg_zestor_outbox_notify_v2'
+          AND tgname IN ('trg_zestor_outbox_notify_v2',
+                         'trg_zestor_outbox_pruned_v1',
+                         'trg_zestor_outbox_truncated_v1')
           AND tgrelid = to_regclass('zestor_outbox')
     )
     AND NOT EXISTS (
@@ -480,8 +484,24 @@ func (s *storePG[T]) ensureSchema(ctx context.Context) error {
 		return tx.Commit(ctx)
 	}
 
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS zestor_kv (
+	names, err := triggerNames(ctx, tx)
+	if err != nil {
+		return err
+	}
+	_, legacy := names["trg_zestor_outbox_notify"]
+
+	// Older processes may be writing meanwhile. They lock zestor_kv, then
+	// zestor_outbox, so this does the same, and it must not ask for a second,
+	// stronger lock on a table later: either way a write could deadlock. So a
+	// statement runs only if its object is missing, since IF NOT EXISTS locks
+	// the table even when there is nothing to do, and zestor_outbox is locked
+	// once, with the strongest mode needed below.
+	lock := `LOCK TABLE zestor_outbox IN SHARE ROW EXCLUSIVE MODE`
+	if legacy {
+		lock = `LOCK TABLE zestor_outbox IN ACCESS EXCLUSIVE MODE`
+	}
+	for _, o := range []struct{ missing, create string }{
+		{`to_regclass('zestor_kv') IS NULL`, `CREATE TABLE IF NOT EXISTS zestor_kv (
 		   ns_id      BIGINT  NOT NULL DEFAULT 0,
 		   kind       TEXT    NOT NULL,
 		   key        TEXT    NOT NULL,
@@ -489,10 +509,9 @@ func (s *storePG[T]) ensureSchema(ctx context.Context) error {
 		   version    BIGINT  NOT NULL DEFAULT 1,
 		   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 		   PRIMARY KEY (ns_id, kind, key)
-		 );`,
-		`CREATE INDEX IF NOT EXISTS idx_kv_kind ON zestor_kv(ns_id, kind);`,
-
-		`CREATE TABLE IF NOT EXISTS zestor_outbox (
+		 );`},
+		{`to_regclass('idx_kv_kind') IS NULL`, `CREATE INDEX IF NOT EXISTS idx_kv_kind ON zestor_kv(ns_id, kind);`},
+		{`to_regclass('zestor_outbox') IS NULL`, `CREATE TABLE IF NOT EXISTS zestor_outbox (
 		   id     BIGSERIAL PRIMARY KEY,
 		   ns_id  BIGINT NOT NULL,
 		   kind   TEXT   NOT NULL,
@@ -500,32 +519,58 @@ func (s *storePG[T]) ensureSchema(ctx context.Context) error {
 		   etype  TEXT   NOT NULL CHECK (etype IN ('create','update','delete')),
 		   value  BYTEA,
 		   at     TIMESTAMPTZ NOT NULL DEFAULT now()
-		 );`,
-		`CREATE INDEX IF NOT EXISTS idx_outbox_kind ON zestor_outbox(ns_id, kind, id);`,
+		 );`},
+		{`true`, lock},
+		{`to_regclass('idx_outbox_kind') IS NULL`, `CREATE INDEX IF NOT EXISTS idx_outbox_kind ON zestor_outbox(ns_id, kind, id);`},
 
 		// The payload carries only what the listener needs to pick a drain, kind
-		// last so it may contain anything. This runs only when the schema is
-		// not current: replacing the function locks it while a writer is inside
-		// the trigger. A body change needs a new function name so the catalog
-		// check fails and this path installs it. The trigger is created only
-		// when it is missing: dropping it on every start takes an exclusive
-		// lock and blocks writers.
-		`CREATE OR REPLACE FUNCTION zestor_notify_v2() RETURNS TRIGGER AS $$
+		// last so it may contain anything. A body change needs a new function
+		// name, so that the check for a current schema fails and installs it.
+		{`to_regproc('zestor_notify_v2') IS NULL`, `CREATE OR REPLACE FUNCTION zestor_notify_v2() RETURNS TRIGGER AS $$
 		   BEGIN
 		     PERFORM pg_notify('` + notifyChannel + `', NEW.ns_id::text || '|' || NEW.kind);
 		     RETURN NEW;
-		   END; $$ LANGUAGE plpgsql;`,
-	}
-	for _, q := range stmts {
-		if _, err := tx.Exec(ctx, q); err != nil {
+		   END; $$ LANGUAGE plpgsql;`},
+
+		// The highest outbox id deleted so far, per kind. A store whose cursor
+		// is below it has missed events. See drainBatchLocked.
+		{`to_regclass('zestor_outbox_pruned') IS NULL`, `CREATE TABLE IF NOT EXISTS zestor_outbox_pruned (
+		   ns_id  BIGINT NOT NULL,
+		   kind   TEXT   NOT NULL,
+		   id     BIGINT NOT NULL,
+		   PRIMARY KEY (ns_id, kind)
+		 );`},
+
+		// A trigger, so that rows deleted by hand or by an older version count
+		// too. Whoever deletes them may use another search_path and may have no
+		// rights on zestor_outbox_pruned, hence the qualified name and SECURITY
+		// DEFINER. TRUNCATE can restart the ids, and the old ones would then
+		// hide new events, so it clears the table instead.
+		{`to_regproc('zestor_outbox_pruned_v1') IS NULL`, `CREATE OR REPLACE FUNCTION zestor_outbox_pruned_v1() RETURNS TRIGGER AS $$
+		   BEGIN
+		     IF TG_OP = 'TRUNCATE' THEN
+		       EXECUTE format('DELETE FROM %I.zestor_outbox_pruned', TG_TABLE_SCHEMA);
+		     ELSE
+		       EXECUTE format('
+		         INSERT INTO %I.zestor_outbox_pruned AS p (ns_id, kind, id)
+		         SELECT ns_id, kind, MAX(id) FROM gone GROUP BY ns_id, kind ORDER BY ns_id, kind
+		         ON CONFLICT (ns_id, kind) DO UPDATE SET id = GREATEST(p.id, EXCLUDED.id)', TG_TABLE_SCHEMA);
+		     END IF;
+		     RETURN NULL;
+		   END; $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp;`},
+	} {
+		var missing bool
+		if err := tx.QueryRow(ctx, `SELECT `+o.missing).Scan(&missing); err != nil {
+			return err
+		}
+		if !missing {
+			continue
+		}
+		if _, err := tx.Exec(ctx, o.create); err != nil {
 			return err
 		}
 	}
 
-	names, err := triggerNames(ctx, tx)
-	if err != nil {
-		return err
-	}
 	if _, ok := names["trg_zestor_outbox_notify_v2"]; !ok {
 		if _, err := tx.Exec(ctx, `
 CREATE TRIGGER trg_zestor_outbox_notify_v2
@@ -534,10 +579,32 @@ CREATE TRIGGER trg_zestor_outbox_notify_v2
 			return err
 		}
 	}
+	if _, ok := names["trg_zestor_outbox_pruned_v1"]; !ok {
+		// Without the trigger, the outbox is new or from an older version. Ids
+		// recorded for an outbox that was dropped mean nothing in this one.
+		for _, q := range []string{
+			`DELETE FROM zestor_outbox_pruned`,
+			`CREATE TRIGGER trg_zestor_outbox_pruned_v1
+			   AFTER DELETE ON zestor_outbox REFERENCING OLD TABLE AS gone
+			   FOR EACH STATEMENT EXECUTE PROCEDURE zestor_outbox_pruned_v1()`,
+		} {
+			if _, err := tx.Exec(ctx, q); err != nil {
+				return err
+			}
+		}
+	}
+	if _, ok := names["trg_zestor_outbox_truncated_v1"]; !ok {
+		if _, err := tx.Exec(ctx, `
+CREATE TRIGGER trg_zestor_outbox_truncated_v1
+   AFTER TRUNCATE ON zestor_outbox
+   FOR EACH STATEMENT EXECUTE PROCEDURE zestor_outbox_pruned_v1()`); err != nil {
+			return err
+		}
+	}
 	// The unversioned trigger still fails writes whose key is long, so drop it
 	// when an older process left it behind. Absent, this is a no-op and takes
 	// no lock.
-	if _, ok := names["trg_zestor_outbox_notify"]; ok {
+	if legacy {
 		if _, err := tx.Exec(ctx, `DROP TRIGGER trg_zestor_outbox_notify ON zestor_outbox`); err != nil {
 			return err
 		}
@@ -1454,6 +1521,10 @@ func (s *storePG[T]) signalListenReady() {
 //
 // The rows are fully collected before publishing, so the hub lock is never held
 // across I/O.
+//
+// If rows the cursor has not reached were deleted, the kind's watches end with
+// ErrWatchOverflow. One statement reads both the rows and the highest deleted
+// id: read separately, a deletion in between would go unnoticed.
 func (s *storePG[T]) drainBatchLocked(ctx context.Context, q querier, c *kindCursor, kind string) (bool, error) {
 	cursor := s.startID
 	if c.seen {
@@ -1462,35 +1533,51 @@ func (s *storePG[T]) drainBatchLocked(ctx context.Context, q querier, c *kindCur
 
 	qctx, qcancel := s.bound(ctx)
 	rows, err := q.Query(qctx, `
-SELECT id, key, etype, value
-  FROM zestor_outbox
- WHERE ns_id=$1 AND kind=$2 AND id > $3
- ORDER BY id
- LIMIT $4`, s.ns, kind, cursor, outboxBatch)
+SELECT p.id, o.id, o.key, o.etype, o.value
+  FROM (SELECT COALESCE(MAX(id), 0) AS id
+          FROM zestor_outbox_pruned
+         WHERE ns_id=$1 AND kind=$2) p
+  LEFT JOIN LATERAL (
+        SELECT id, key, etype, value
+          FROM zestor_outbox
+         WHERE ns_id=$1 AND kind=$2 AND id > $3
+         ORDER BY id
+         LIMIT $4) o ON true
+ ORDER BY o.id`, s.ns, kind, cursor, outboxBatch)
 	if err != nil {
 		qcancel()
 		return false, err
 	}
 
 	var (
-		evs       []*store.Event[T]
-		highest   = cursor
-		iterErr   error
-		decodeErr error
+		evs     []*store.Event[T]
+		highest = cursor
+		iterErr error
+		failErr error // ends the kind's watches
 	)
 	for rows.Next() {
-		var id int64
-		var name, etype string
+		var pruned int64
+		var rowID *int64 // nil, like the columns after it, if there is no row
+		var rowKey, rowType *string
 		var val []byte
-		if err := rows.Scan(&id, &name, &etype, &val); err != nil {
+		if err := rows.Scan(&pruned, &rowID, &rowKey, &rowType, &val); err != nil {
 			iterErr = err
 			break
 		}
+		if pruned > cursor {
+			failErr = fmt.Errorf("%w: unread outbox rows of kind %s were deleted", store.ErrWatchOverflow, kind)
+			highest = pruned
+			break
+		}
+		if rowID == nil {
+			break
+		}
+		id, name, etype := *rowID, *rowKey, *rowType
 		var obj T
 		if err := unmarshalAs(s.codec, val, &obj); err != nil {
 			// Skip the row. Leaving the cursor in front of it makes every
 			// later drain retry it forever, and every later Watch fails.
-			decodeErr = fmt.Errorf("%w: outbox row %d (%s/%s): %v", store.ErrDecode, id, kind, name, err)
+			failErr = fmt.Errorf("%w: outbox row %d (%s/%s): %v", store.ErrDecode, id, kind, name, err)
 			if id > highest {
 				highest = id
 			}
@@ -1521,10 +1608,11 @@ SELECT id, key, etype, value
 		c.lastID = highest
 		c.seen = true
 	}
-	if decodeErr != nil {
+	if failErr != nil {
 		// Events already queued are delivered first; then the watch ends.
-		// The cursor is past the bad row, so a re-watch is not stuck on it.
-		s.hub.Fail(kind, decodeErr)
+		// The cursor is past the bad row or the gap, so a re-watch is not
+		// stuck on it.
+		s.hub.Fail(kind, failErr)
 		return true, nil
 	}
 	return len(evs) > 0, nil
@@ -1558,7 +1646,8 @@ func (s *storePG[T]) triggerDrain(ctx context.Context, kind string) {
 	}
 }
 
-// advanceCursorLocked moves kind's cursor to the newest outbox row visible to q.
+// advanceCursorLocked moves kind's cursor to the newest outbox row visible to q,
+// deleted ones included: a new watcher is not owed those.
 // The caller holds c.mu. Writers in a namespace commit in id order, so a
 // committed max cannot leave an older row still in flight.
 func (s *storePG[T]) advanceCursorLocked(ctx context.Context, q querier, c *kindCursor, kind string) error {
@@ -1570,9 +1659,9 @@ func (s *storePG[T]) advanceCursorLocked(ctx context.Context, q querier, c *kind
 	defer cancel()
 	var maxID int64
 	err := q.QueryRow(qctx, `
-SELECT COALESCE(MAX(id), $3)
-  FROM zestor_outbox
- WHERE ns_id = $1 AND kind = $2 AND id > $3`, s.ns, kind, cursor).Scan(&maxID)
+SELECT GREATEST($3::bigint,
+       (SELECT MAX(id) FROM zestor_outbox WHERE ns_id = $1 AND kind = $2 AND id > $3),
+       (SELECT id FROM zestor_outbox_pruned WHERE ns_id = $1 AND kind = $2))`, s.ns, kind, cursor).Scan(&maxID)
 	if err != nil {
 		return err
 	}

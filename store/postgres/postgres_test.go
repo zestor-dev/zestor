@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -697,8 +698,10 @@ SELECT tgname FROM pg_trigger
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != 1 || names[0] != "trg_zestor_outbox_notify_v2" {
-		t.Fatalf("triggers = %v, want only trg_zestor_outbox_notify_v2", names)
+	slices.Sort(names)
+	want := []string{"trg_zestor_outbox_notify_v2", "trg_zestor_outbox_pruned_v1", "trg_zestor_outbox_truncated_v1"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("triggers = %v, want %v", names, want)
 	}
 }
 
