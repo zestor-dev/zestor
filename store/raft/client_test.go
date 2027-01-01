@@ -627,6 +627,56 @@ func TestClientClose(t *testing.T) {
 	t.Fatalf("%d goroutines, %d before\n%s", runtime.NumGoroutine(), before, b[:runtime.Stack(b, true)])
 }
 
+// Close ends a watch in the same way while that is connecting.
+func TestClientCloseWhileAWatchConnects(t *testing.T) {
+	t.Parallel()
+	c, _ := newTCP(t, 1, nil, Config{}, none())
+	c.leader()
+	for range 200 {
+		s := c.dial()
+		asked := make(chan struct{}, 1)
+		s.http.Transport = &hangs{RoundTripper: s.http.Transport, asked: asked}
+		ctx := ctxT(t, 20*time.Second)
+		ch, err := s.Watch(ctx, "k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-asked
+		_ = s.Close()
+		if ev := <-ch; ev == nil || ev.Err != store.ErrClosed {
+			t.Fatalf("the watch ended with %+v", ev)
+		}
+		s = c.dial()
+		s.http.Transport = &hangs{RoundTripper: s.http.Transport, asked: asked, watches: 1}
+		go func() { <-asked; _ = s.Close() }()
+		if _, err := s.Watch(ctx, "k"); !errors.Is(err, store.ErrClosed) {
+			t.Fatal("Watch:", err)
+		}
+	}
+}
+
+// hangs ends the first watch right after its start. The ones after it get no
+// answer.
+type hangs struct {
+	http.RoundTripper
+	asked   chan struct{}
+	watches int
+}
+
+func (h *hangs) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !strings.HasSuffix(r.URL.Path, "/Watch") {
+		return h.RoundTripper.RoundTrip(r)
+	}
+	if h.watches++; h.watches == 1 {
+		ctx, cancel := context.WithCancel(r.Context())
+		time.AfterFunc(20*time.Millisecond, cancel)
+		return h.RoundTripper.RoundTrip(r.WithContext(ctx))
+	}
+	h.asked <- struct{}{}
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
 // Many callers share a connection.
 func TestClientConnections(t *testing.T) {
 	t.Parallel()
