@@ -23,6 +23,7 @@ import (
 	"github.com/zestor-dev/zestor/codec"
 	"github.com/zestor-dev/zestor/remote"
 	"github.com/zestor-dev/zestor/store"
+	"github.com/zestor-dev/zestor/store/internal/watchhub"
 )
 
 // ClientConfig configures Dial.
@@ -460,13 +461,15 @@ func (c *Client[T]) Close() error {
 
 // Watch goes on when another node becomes the leader: it then sends what changed
 // in between, so nothing is lost, but several changes of a key may arrive as
-// one. To be able to, it fetches the whole kind each time it connects, and keeps
-// a copy of it.
+// one. A key that was deleted and created again in between arrives as an update,
+// even if WithEventTypes leaves updates out, which means not at all. To find the
+// changes, the client fetches the whole kind each time it connects, and keeps a
+// copy of it.
 //
 // It ends like the watch of any other store, if ctx ends, the consumer falls
 // behind, or the client is closed. While there is no leader it is silent.
 func (c *Client[T]) Watch(ctx context.Context, kind string, opts ...store.WatchOption[T]) (<-chan *store.Event[T], error) {
-	w := &watch[T]{c: c, kind: kind, ctx: ctx, seen: map[string][]byte{}, out: make(chan *store.Event[T], 1)}
+	w := &watch[T]{c: c, kind: kind, ctx: ctx, seen: map[string][]byte{}, out: make(chan *store.Event[T], 1), pause: minPause}
 	for _, o := range opts {
 		if o != nil {
 			o(&w.cfg)
@@ -475,54 +478,64 @@ func (c *Client[T]) Watch(ctx context.Context, kind string, opts ...store.WatchO
 	if err := c.enter(ctx); err != nil {
 		return nil, err
 	}
-	for {
-		in, err := w.open()
-		if err != nil {
-			c.calls.Done()
-			return nil, err
-		}
-		// Without replay, the caller learns only of changes after this returns,
-		// so what they are compared with has to be complete by then.
-		ready := !w.cfg.Initial
-		if ready && !w.state(in) {
-			in.end()
-			if w.err != nil {
-				c.calls.Done()
-				return nil, w.err
-			}
-			continue
-		}
-		go w.run(in, ready)
-		return w.out, nil
+	// The caller learns of every change after this returns, so what they are
+	// compared with has to be complete by then.
+	in, err := w.connect()
+	if err != nil {
+		c.calls.Done()
+		return nil, err
 	}
+	go w.run(in)
+	return w.out, nil
 }
 
-type watch[T any] struct {
-	c    *Client[T]
-	kind string
-	ctx  context.Context
-	cfg  store.WatchCfg[T]
-	out  chan *store.Event[T]
+// filteredBuffer is the least buffer of a watch at the node if the consumer
+// does not want every event. The client needs them all, and a burst of others
+// must not end the watch.
+const filteredBuffer = 1 << 16
 
-	seen   map[string][]byte // what the consumer knows, encoded
-	synced bool              // it knows a complete state
-	err    error             // ends the watch
+// errBroken ends the events of one source, but not the watch.
+var errBroken = errors.New("raft: the watch of the node ended")
+
+type watch[T any] struct {
+	c     *Client[T]
+	kind  string
+	ctx   context.Context
+	cfg   store.WatchCfg[T]
+	out   chan *store.Event[T]
+	pause time.Duration // before the next source
+
+	seen   map[string][]byte // the state at the last event, encoded
+	synced bool              // seen holds a state
 }
 
 // source is the watch of one node.
 type source[T any] struct {
 	ch    <-chan *store.Event[T]
-	state int // events that are the state at the start, and come first
+	state int               // events that are the state at the start, and come first
+	diff  []*store.Event[T] // what that state changes for the consumer
 	end   context.CancelFunc
+}
+
+func (w *watch[T]) wants(et store.EventType) bool {
+	_, ok := w.cfg.EventTypes[et]
+	return ok || w.cfg.EventTypes == nil
 }
 
 func (w *watch[T]) open() (source[T], error) {
 	opts := []store.WatchOption[T]{store.WithInitialReplay[T]()}
-	if w.cfg.BufferSize > 0 {
-		opts = append(opts, store.WithBufferSize[T](w.cfg.BufferSize))
+	size := w.cfg.BufferSize
+	if w.wants(store.EventTypeCreate) && w.wants(store.EventTypeUpdate) && w.wants(store.EventTypeDelete) {
+		if w.cfg.Coalesce {
+			opts = append(opts, store.WithCoalescing[T]())
+		}
+	} else {
+		// Merged here only, after the filter: an event that the node merged may
+		// be of another type than those it stands for.
+		size = max(size, filteredBuffer)
 	}
-	if w.cfg.Coalesce {
-		opts = append(opts, store.WithCoalescing[T]())
+	if size > 0 {
+		opts = append(opts, store.WithBufferSize[T](size))
 	}
 	var in source[T]
 	err := w.c.do(w.ctx, func(ctx context.Context, n *remote.Client[T]) error {
@@ -534,99 +547,88 @@ func (w *watch[T]) open() (source[T], error) {
 			cancel()
 			return err
 		}
-		in = source[T]{ch, int(ctx.Value(callKey{}).(*call).replay.Load()), func() { stop(); cancel() }}
+		in = source[T]{ch: ch, state: int(ctx.Value(callKey{}).(*call).replay.Load()), end: func() { stop(); cancel() }}
 		return nil
 	})
 	return in, err
 }
 
-// run owns out. ready means that the state of in is dealt with.
-func (w *watch[T]) run(in source[T], ready bool) {
-	defer w.c.calls.Done()
-	defer close(w.out)
-	for pause := minPause; ; pause = min(2*pause, maxPause) {
-		start := time.Now()
-		if ready || w.state(in) {
-			w.changes(in)
+// connect returns a source whose state has arrived. Nothing is done with a state
+// that breaks off.
+func (w *watch[T]) connect() (source[T], error) {
+	for {
+		in, err := w.open()
+		if err != nil {
+			return in, err
 		}
-		ready = false
+		state := make([]*store.Event[T], 0, in.state)
+		for err == nil && len(state) < in.state {
+			var ev *store.Event[T]
+			if ev, err = w.next(in); err == nil {
+				state = append(state, ev)
+			}
+		}
+		if err == nil {
+			in.diff = w.diff(state)
+			return in, nil
+		}
 		in.end()
-		if time.Since(start) > time.Second {
-			pause = minPause
+		if err != errBroken {
+			return in, err
 		}
-		select {
-		case <-time.After(pause):
-		case <-w.ctx.Done():
-			return
-		case <-w.c.base.Done():
-		}
-		if w.err == nil {
-			in, w.err = w.open()
-		}
-		if w.err != nil {
-			break
-		}
+		w.wait()
 	}
-	if w.ctx.Err() != nil {
-		return
-	}
-	end := &store.Event[T]{Kind: w.kind, EventType: store.EventTypeError, Err: w.err}
+}
+
+// wait keeps a source that always breaks from being tried all the time.
+func (w *watch[T]) wait() {
 	select {
-	case w.out <- end:
+	case <-time.After(w.pause):
 	case <-w.ctx.Done():
-	case <-w.c.base.Done(): // Close does not wait for the consumer
-		end.Err = store.ErrClosed
-		select {
-		case w.out <- end:
-		default:
-		}
+	case <-w.c.base.Done():
 	}
+	w.pause = min(2*w.pause, maxPause)
 }
 
-// next returns false if the source has ended. If it ended the watch as well,
-// err is set.
-func (w *watch[T]) next(in source[T]) (*store.Event[T], bool) {
+// next returns errBroken if the source has ended, or the error that ends the
+// watch as well.
+func (w *watch[T]) next(in source[T]) (*store.Event[T], error) {
 	ev, ok := <-in.ch
-	if !ok {
-		return nil, false
-	}
-	if ev.EventType != store.EventTypeError {
-		return ev, true
-	}
 	switch {
-	case errors.Is(ev.Err, remote.ErrDisconnected), errors.Is(ev.Err, store.ErrClosed), errors.Is(ev.Err, ErrNotLeader):
-	default:
-		w.err = ev.Err
+	case !ok:
+		return nil, errBroken
+	case ev.EventType != store.EventTypeError:
+		return ev, nil
+	case errors.Is(ev.Err, remote.ErrDisconnected), errors.Is(ev.Err, store.ErrClosed), errors.Is(ev.Err, ErrNotLeader),
+		// The connection was too slow, not the consumer.
+		errors.Is(ev.Err, store.ErrWatchOverflow) && w.cfg.Coalesce:
+		return nil, errBroken
 	}
-	return nil, false
+	return nil, ev.Err
 }
 
-// state takes the state that a source starts with, and sends how it differs
-// from what the consumer knows. It returns false if the source ended first.
-func (w *watch[T]) state(in source[T]) bool {
-	got := make(map[string]bool, in.state)
-	for range in.state {
-		ev, ok := w.next(in)
-		if !ok {
-			return false
-		}
+// diff replaces what was seen by a new state, and returns the events that tell
+// the consumer.
+func (w *watch[T]) diff(state []*store.Event[T]) (diff []*store.Event[T]) {
+	got := make(map[string]bool, len(state))
+	for _, ev := range state {
 		got[ev.Name] = true
 		prev, known := w.seen[ev.Name]
 		raw := w.note(ev)
-		c := *ev
-		switch {
-		case known && raw != nil && bytes.Equal(prev, raw):
-			continue
-		case known:
-			c.EventType, c.Replay = store.EventTypeUpdate, false
-		case w.synced:
-			c.Replay = false
-		case !w.cfg.Initial:
+		if !w.synced {
+			if w.cfg.Initial {
+				diff = append(diff, ev)
+			}
 			continue
 		}
-		if !w.send(&c) {
-			return false
+		if known && raw != nil && bytes.Equal(prev, raw) {
+			continue
 		}
+		ev.Replay = false
+		if known {
+			ev.EventType = store.EventTypeUpdate
+		}
+		diff = append(diff, ev)
 	}
 	for _, k := range slices.Sorted(maps.Keys(w.seen)) {
 		if got[k] {
@@ -635,25 +637,10 @@ func (w *watch[T]) state(in source[T]) bool {
 		ev := &store.Event[T]{Kind: w.kind, Name: k, EventType: store.EventTypeDelete}
 		_ = w.c.codec.Unmarshal(w.seen[k], &ev.Object)
 		delete(w.seen, k)
-		if !w.send(ev) {
-			return false
-		}
+		diff = append(diff, ev)
 	}
 	w.synced = true
-	return true
-}
-
-func (w *watch[T]) changes(in source[T]) {
-	for {
-		ev, ok := w.next(in)
-		if !ok {
-			return
-		}
-		w.note(ev)
-		if !w.send(ev) {
-			return
-		}
-	}
+	return diff
 }
 
 // note keeps what the event says. It is encoded, as the consumer may change
@@ -668,10 +655,82 @@ func (w *watch[T]) note(ev *store.Event[T]) []byte {
 	return raw
 }
 
-func (w *watch[T]) send(ev *store.Event[T]) bool {
-	if _, ok := w.cfg.EventTypes[ev.EventType]; !ok && w.cfg.EventTypes != nil {
-		return true
+// run owns out.
+func (w *watch[T]) run(in source[T]) {
+	defer w.c.calls.Done()
+	defer close(w.out)
+	var err error
+	for err == nil {
+		start := time.Now()
+		if err = w.serve(in); err != errBroken {
+			break
+		}
+		if time.Since(start) > time.Second {
+			w.pause = minPause
+		}
+		w.wait()
+		in, err = w.connect()
 	}
+	if w.ctx.Err() != nil {
+		return
+	}
+	end := &store.Event[T]{Kind: w.kind, EventType: store.EventTypeError, Err: err}
+	select {
+	case w.out <- end:
+	case <-w.ctx.Done():
+	case <-w.c.base.Done(): // Close does not wait for the consumer
+		end.Err = store.ErrClosed
+		select {
+		case w.out <- end:
+		default:
+		}
+	}
+}
+
+// serve sends the consumer what comes from in, until that ends. The events pass
+// through a hub, as in any other store. It filters them, and then buffers or
+// merges them, while seen follows all of them.
+func (w *watch[T]) serve(in source[T]) error {
+	hub, fed := watchhub.New[T](), make(chan struct{})
+	cfg := w.cfg
+	cfg.Initial = false
+	events, err := hub.Subscribe(w.ctx, w.kind, &cfg, watchhub.Hooks[T]{})
+	if err != nil {
+		in.end()
+		return err
+	}
+	go func() {
+		defer close(fed)
+		for {
+			ev, err := w.next(in)
+			if err != nil {
+				hub.Fail(w.kind, err)
+				return
+			}
+			w.note(ev)
+			hub.Publish(w.kind, ev)
+		}
+	}()
+	defer func() { in.end(); <-fed; hub.Close() }()
+	// These do not count towards the buffer, however many they are.
+	for i, ev := range in.diff {
+		in.diff[i] = nil
+		if w.wants(ev.EventType) && !w.send(ev) {
+			return errBroken
+		}
+	}
+	for ev := range events {
+		if ev.EventType == store.EventTypeError {
+			return ev.Err
+		}
+		if !w.send(ev) {
+			break
+		}
+	}
+	return errBroken // or ctx ended, or the client is closed
+}
+
+func (w *watch[T]) send(ev *store.Event[T]) bool {
 	select {
 	case w.out <- ev:
 		return true

@@ -114,7 +114,7 @@ It is a `store.Store`, without `Update` and paging. It needs no disk and no addr
 - **Without a leader, calls wait** until there is one or `ctx` ends. Give them a context with a timeout.
 - **A write whose connection breaks returns `ErrUncertain`**, and is not repeated. The client repeats only what certainly had no effect.
 - **`SetFn` may run your function more than once.** It runs in your process, and starts over if the value has changed meanwhile.
-- **A watch survives a change of the leader.** It then sends what changed in between, deletes included. Several changes of a key may arrive as one. For this, it fetches the whole kind each time it connects, and keeps a copy of it. It can hold two events more than `WithBufferSize` says.
+- **A watch survives a change of the leader.** It then sends what changed in between, deletes included. Several changes of a key may arrive as one: a key deleted and created again arrives as an update, or not at all if `WithEventTypes` leaves updates out. For this, the client fetches the whole kind each time it connects, and keeps a copy of it. It can hold two events more than `WithBufferSize` says.
 
 A node that disappears without closing its connections is noticed after about 5 seconds.
 

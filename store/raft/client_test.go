@@ -7,9 +7,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	mrand "math/rand/v2"
 	"net"
+	"net/http"
+	"net/http/httptrace"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -204,6 +209,217 @@ func TestClientWatchCatchesUp(t *testing.T) {
 	}
 }
 
+// breaks ends the first watch after some bytes, and calls then before the client
+// learns of it.
+type breaks struct {
+	http.RoundTripper
+	after int
+	then  func()
+	once  sync.Once
+}
+
+func (b *breaks) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := b.RoundTripper.RoundTrip(r)
+	if err == nil && strings.HasSuffix(r.URL.Path, "/Watch") {
+		b.once.Do(func() { resp.Body = &broken{resp.Body, b.after, b.then} })
+	}
+	return resp, err
+}
+
+type broken struct {
+	io.ReadCloser
+	left int
+	then func()
+}
+
+func (b *broken) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		if b.then != nil {
+			b.then()
+			b.then = nil
+		}
+		return 0, io.ErrUnexpectedEOF
+	}
+	n, err := b.ReadCloser.Read(p[:min(len(p), b.left)])
+	b.left -= n
+	return n, err
+}
+
+// The connection breaks within the state that a watch starts with. What had
+// arrived of it is nothing that the consumer knows.
+func TestClientWatchBreaksAtTheStart(t *testing.T) {
+	t.Parallel()
+	for _, initial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replay=%v", initial), func(t *testing.T) {
+			t.Parallel()
+			c, _ := newTCP(t, 1, nil, Config{}, none())
+			_, l := c.leader()
+			ctx := ctxT(t, 10*time.Second)
+			long := strings.Repeat("x", 600)
+			if err := l.SetMany(ctx, "k", map[string]V{"a": {Name: long}, "b": {Name: long}, "c": {Name: long}}); err != nil {
+				t.Fatal(err)
+			}
+			s := c.dial()
+			broke := false
+			s.http.Transport = &breaks{RoundTripper: s.http.Transport, after: 1700, then: func() {
+				broke = true
+				for _, k := range []string{"a", "b", "c"} {
+					_, _, _ = l.Delete(ctx, "k", k)
+				}
+				_, _ = l.Set(ctx, "k", "d", V{N: 1})
+			}}
+			var opts []store.WatchOption[V]
+			want := []string{"create e 2 false"}
+			if initial {
+				opts = append(opts, store.WithInitialReplay[V]())
+				want = []string{"create d 1 true", "create e 2 false"}
+			}
+			ch, err := s.Watch(ctx, "k", opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !broke {
+				t.Fatal("the connection did not break")
+			}
+			if _, err := l.Set(ctx, "k", "e", V{N: 2}); err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range want {
+				ev := <-ch
+				if ev == nil {
+					t.Fatal("the watch ended")
+				}
+				if got := fmt.Sprintf("%s %s %d %v", ev.EventType, ev.Name, ev.Object.N, ev.Replay); got != w {
+					t.Errorf("got %s, want %s", got, w)
+				}
+			}
+		})
+	}
+}
+
+// A merged event must not be of a type that the consumer left out, and events
+// that it left out must not take room in its buffer.
+func TestClientWatchFilters(t *testing.T) {
+	t.Parallel()
+	c, _ := newTCP(t, 1, nil, Config{}, none())
+	_, l := c.leader()
+	ctx := ctxT(t, 90*time.Second)
+	types := []store.EventType{store.EventTypeCreate, store.EventTypeUpdate, store.EventTypeDelete}
+	fold := func(m map[string]V, ev *store.Event[V]) {
+		if ev.EventType == store.EventTypeDelete {
+			delete(m, ev.Name)
+		} else {
+			m[ev.Name] = ev.Object
+		}
+	}
+	for mask := 1; mask < 8; mask++ {
+		t.Run(fmt.Sprintf("%03b", mask), func(t *testing.T) {
+			t.Parallel()
+			kind := fmt.Sprint("k", mask)
+			var wanted []store.EventType
+			for i, et := range types {
+				if mask&(1<<i) != 0 {
+					wanted = append(wanted, et)
+				}
+			}
+			state := map[string]V{"a": {}, "b": {}, "c": {}}
+			if err := l.SetMany(ctx, kind, state); err != nil {
+				t.Fatal(err)
+			}
+			// What the consumer knows, and what it would if it got every event.
+			view, every := maps.Clone(state), maps.Clone(state)
+			ch, err := c.dial().Watch(ctx, kind, store.WithEventTypes[V](wanted...), store.WithCoalescing[V](), store.WithBufferSize[V](1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			take := func(ev *store.Event[V]) {
+				if ev == nil || !slices.Contains(wanted, ev.EventType) {
+					t.Fatalf("got %+v", ev)
+				}
+				fold(view, ev)
+			}
+			r := mrand.New(mrand.NewPCG(uint64(mask), 1))
+			for n := range 400 {
+				ev := &store.Event[V]{Name: string(rune('a' + r.IntN(6))), EventType: store.EventTypeCreate, Object: V{N: n + 1}}
+				if old, ok := state[ev.Name]; ok {
+					ev.EventType = store.EventTypeUpdate
+					if r.IntN(2) == 0 {
+						ev.EventType, ev.Object = store.EventTypeDelete, old
+					}
+				}
+				var err error
+				if ev.EventType == store.EventTypeDelete {
+					_, _, err = l.Delete(ctx, kind, ev.Name)
+				} else {
+					_, err = l.Set(ctx, kind, ev.Name, ev.Object)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				fold(state, ev)
+				if slices.Contains(wanted, ev.EventType) {
+					fold(every, ev)
+				}
+				if n%40 == 39 { // it reads rarely, and little
+					select {
+					case ev := <-ch:
+						take(ev)
+					default:
+					}
+				}
+			}
+			for quiet := false; !quiet; {
+				select {
+				case ev := <-ch:
+					take(ev)
+				case <-time.After(300 * time.Millisecond):
+					quiet = true
+				}
+			}
+			if !maps.Equal(view, every) {
+				t.Errorf("the consumer has %v, every event gives %v", view, every)
+			}
+		})
+	}
+}
+
+func TestClientWatchBurstOfOtherEvents(t *testing.T) {
+	t.Parallel()
+	c, _ := newTCP(t, 1, nil, Config{}, none())
+	_, l := c.leader()
+	ctx := ctxT(t, 30*time.Second)
+	ch, err := c.dial().Watch(ctx, "k", store.WithEventTypes[V](store.EventTypeDelete))
+	if err != nil {
+		t.Fatal(err)
+	}
+	many := map[string]V{}
+	for i := range 1000 {
+		many[fmt.Sprint(i)] = V{}
+	}
+	if err := l.SetMany(ctx, "k", many); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.Delete(ctx, "k", "7"); err != nil {
+		t.Fatal(err)
+	}
+	if ev := <-ch; ev == nil || ev.EventType != store.EventTypeDelete || ev.Name != "7" {
+		t.Errorf("got %+v", ev)
+	}
+}
+
+// If the node's buffer overflows, the connection was too slow. A watch that
+// merges goes on with the current state, others end.
+func TestClientWatchOverflowAtTheNode(t *testing.T) {
+	for merges, want := range map[bool]error{true: errBroken, false: store.ErrWatchOverflow} {
+		ch := make(chan *store.Event[V], 1)
+		ch <- &store.Event[V]{EventType: store.EventTypeError, Err: store.ErrWatchOverflow}
+		w := &watch[V]{cfg: store.WatchCfg[V]{Coalesce: merges}}
+		if _, err := w.next(source[V]{ch: ch}); err != want {
+			t.Errorf("merges=%v: %v, want %v", merges, err, want)
+		}
+	}
+}
+
 func TestClientOutcomes(t *testing.T) {
 	t.Parallel()
 	c, ps := newTCP(t, 1, nil, Config{MaxEntry: 1 << 10}, none())
@@ -227,18 +443,21 @@ func TestClientOutcomes(t *testing.T) {
 		}
 	}
 
-	offline(p, func() {
-		time.Sleep(50 * time.Millisecond) // until the client knows
-		_, err := s.Set(short(), "k", "a", V{N: 2})
-		never("a write that was not sent", err)
-		_, _, err = s.Get(short(), "k", "a")
-		never("a read", err)
-	})
+	// It knows the leader, but has no connection and gets none.
+	apart := c.dial()
+	apart.leader = c.cfg.Peers[addr(0)]
+	apart.http.Transport.(tracer).DialContext = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("refused")
+	}
+	_, err := apart.Set(short(), "k", "a", V{N: 2})
+	never("a write that was not sent", err)
+	_, _, err = apart.Get(short(), "k", "a")
+	never("a read", err)
 	if v, _, err := s.Get(ctx, "k", "a"); err != nil || v.N != 1 {
 		t.Fatal(v, err)
 	}
 	p.set(func() { p.stall = true })
-	_, err := s.Set(short(), "k", "a", V{N: 3})
+	_, err = s.Set(short(), "k", "a", V{N: 3})
 	unsure("a write without an answer", err)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Error("the error of the context is missing:", err)
@@ -247,14 +466,16 @@ func TestClientOutcomes(t *testing.T) {
 	never("SetFn that could not read", err)
 
 	// The connection breaks under a write, and under a read, which starts over.
-	time.AfterFunc(200*time.Millisecond, func() { p.drop(); p.heal() })
+	sent := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) { go func() { p.drop(); p.heal() }() },
+	})
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		if _, err := s.Count(ctx, "k"); err != nil {
 			t.Error("read:", err)
 		}
 	})
-	_, err = s.Set(ctx, "k", "b", V{N: 4})
+	_, err = s.Set(sent, "k", "b", V{N: 4})
 	unsure("a write whose connection broke", err)
 	wg.Wait()
 
