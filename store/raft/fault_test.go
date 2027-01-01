@@ -723,7 +723,7 @@ func leaderOf(t testing.TB, ss []*Store[V]) *Store[V] {
 	return nil
 }
 
-func selfSigned(t *testing.T) *tls.Config {
+func selfSigned(t testing.TB) *tls.Config {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), crand.Reader)
 	tpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,

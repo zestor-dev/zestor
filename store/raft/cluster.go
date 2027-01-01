@@ -44,10 +44,28 @@ type Config struct {
 	// followers. The same on every node. Default 8 MiB.
 	MaxEntry int
 
+	// Allow, if set, is asked about every connection once its certificate has
+	// been verified, and refuses it with an error. So it can keep a client from
+	// taking part in the cluster, which any host that connects otherwise can.
+	// It needs TLS.
+	Allow func(Role, tls.ConnectionState) error
+
+	// Errors are the ones, such as those of validators, that errors.Is finds in
+	// what a client returns. Give the client the same.
+	Errors []error
+
 	// Changed by tests.
 	wait time.Duration // for raft's calls; default 10s
 	most int           // see gate; default 16 MiB
 }
+
+// Role is what a connection is used for.
+type Role int
+
+const (
+	RoleMember Role = iota // of the cluster
+	RoleClient             // see Dial
+)
 
 func (c Config) raft() *raft.Config {
 	rc := raft.DefaultConfig()
@@ -87,6 +105,9 @@ func Open[T any](c Config, o store.StoreOptions[T]) (_ *Store[T], err error) {
 	}
 	if c.Dir == "" {
 		return nil, errors.New("raft: Dir is required")
+	}
+	if c.Allow != nil && c.TLS == nil {
+		return nil, errors.New("raft: Allow needs TLS")
 	}
 	if err := os.MkdirAll(c.Dir, 0o700); err != nil {
 		return nil, err
@@ -131,7 +152,7 @@ func Open[T any](c Config, o store.StoreOptions[T]) (_ *Store[T], err error) {
 	if c.TLS != nil {
 		ln = tls.NewListener(ln, c.TLS)
 	}
-	m := newMux(ln, c.TLS, fullAddr(addr, ident))
+	m := newMux(ln, c.TLS, fullAddr(addr, ident), c.Allow)
 	m.patience = max(m.patience, 2*c.Heartbeat)
 	if c.wait == 0 {
 		c.wait = 10 * time.Second
@@ -145,7 +166,11 @@ func Open[T any](c Config, o store.StoreOptions[T]) (_ *Store[T], err error) {
 		MaxRPCsInFlight: 1,
 	})
 	closers = append(closers, trans.Close)
-	return open(c, o, bolt, bolt, snaps, trans, m, closers)
+	s, err := open(c, o, bolt, bolt, snaps, trans, m, closers)
+	if err == nil {
+		s.stopServing = s.serveClients(&clients{m: m, done: make(chan struct{})}, c, out)
+	}
+	return s, err
 }
 
 func open[T any](c Config, o store.StoreOptions[T], logs raft.LogStore, stable raft.StableStore, snaps raft.SnapshotStore, tr transport, net peers, closers []func() error) (*Store[T], error) {

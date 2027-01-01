@@ -349,18 +349,21 @@ func (s *Store[T]) admit(ctx context.Context, id, host string) error {
 
 // ---- network
 
-// mux shares one listener between raft and the messages above. A connection
-// starts with its kind and a length-prefixed string: the full address it is
-// meant for, or a message.
+// mux shares one listener between raft, the messages above, and clients. A
+// connection starts with its kind and a length-prefixed string: the full address
+// it is meant for, a message, or for a client nothing.
 type mux struct {
 	net.Listener
 	tls  *tls.Config
 	addr string
 	ch   chan net.Conn
-	done chan struct{}
-	once sync.Once
-	ctx  context.Context // ends with Close
-	stop context.CancelFunc
+	// clients takes the connections of clients, which it owns from then on.
+	clients chan net.Conn
+	allow   func(Role, tls.ConnectionState) error
+	done    chan struct{}
+	once    sync.Once
+	ctx     context.Context // ends with Close
+	stop    context.CancelFunc
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
@@ -387,11 +390,12 @@ const (
 
 	kindRaft    = 'R'
 	kindMessage = 'M'
+	kindClient  = 'C'
 	maxFrame    = 1 << 14
 )
 
-func newMux(l net.Listener, c *tls.Config, addr string) *mux {
-	m := &mux{Listener: l, tls: c, addr: addr, ch: make(chan net.Conn), done: make(chan struct{}), conns: map[net.Conn]struct{}{}, idle: map[string][]idleConn{}, raft: map[*raftConn]struct{}{}, patience: 2 * time.Second}
+func newMux(l net.Listener, c *tls.Config, addr string, allow func(Role, tls.ConnectionState) error) *mux {
+	m := &mux{allow: allow, Listener: l, tls: c, addr: addr, ch: make(chan net.Conn), clients: make(chan net.Conn), done: make(chan struct{}), conns: map[net.Conn]struct{}{}, idle: map[string][]idleConn{}, raft: map[*raftConn]struct{}{}, patience: 2 * time.Second}
 	m.ctx, m.stop = context.WithCancel(context.Background())
 	go m.accept()
 	return m
@@ -426,6 +430,27 @@ func (t *tracked) Close() error {
 	return t.Conn.Close()
 }
 
+// release returns the connection, which is no longer closed with the mux.
+func (t *tracked) release() net.Conn {
+	t.m.mu.Lock()
+	defer t.m.mu.Unlock()
+	delete(t.m.conns, t.Conn)
+	return t.Conn
+}
+
+// allowed asks Config.Allow. By now the TLS handshake is done.
+func (m *mux) allowed(c net.Conn, kind byte) bool {
+	if m.allow == nil {
+		return true
+	}
+	role := RoleMember
+	if kind == kindClient {
+		role = RoleClient
+	}
+	t, ok := c.(*tracked).Conn.(*tls.Conn)
+	return ok && m.allow(role, t.ConnectionState()) == nil
+}
+
 func (m *mux) track(c net.Conn) net.Conn {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -446,6 +471,17 @@ func (m *mux) route(c net.Conn) {
 		return
 	}
 	b, err := readFrame(c)
+	if err == nil && !m.allowed(c, kind[0]) {
+		err = errors.New("not allowed")
+	}
+	if err == nil && kind[0] == kindClient {
+		_ = c.SetDeadline(time.Time{})
+		select {
+		case m.clients <- c.(*tracked).release():
+			return
+		case <-m.done:
+		}
+	}
 	if err == nil && kind[0] == kindRaft && string(b) == m.addr {
 		_ = c.SetDeadline(time.Time{})
 		select {

@@ -50,7 +50,7 @@ The first start needs every node in `Peers` to be running. After that, a majorit
 
 ## Reading and writing
 
-Only the leader accepts writes. Another node returns `ErrNotLeader`, and `Leader` tells which one to ask.
+Only the leader accepts writes. Another node returns `ErrNotLeader`, and `Leader` tells which one to ask. A [client](#clients) finds the leader by itself.
 
 | Error | Meaning |
 |-------|---------|
@@ -91,6 +91,35 @@ A timeout on the context you pass to `Lead` limits the work too, not only the wa
 
 > A process that was suspended, for example by a paused virtual machine, or whose network is slower than `Heartbeat`, can believe for up to a second or so that it still leads. Its writes to the store fail, but what it sends elsewhere does not. If that matters, give the receiver something to compare, such as a counter you increase in the store when you start to lead.
 
+## Clients
+
+A process that is not a member can use the store too. Keep the cluster at 3 or 5 members, and let everything else connect as a client:
+
+```go
+c, err := raft.Dial[Job](raft.ClientConfig{
+    Peers: []string{"a.example:7946", "b.example:7946", "c.example:7946"},
+    TLS:   tlsConfig,
+})
+if err != nil {
+    log.Fatal(err)
+}
+defer c.Close()
+
+_, err = c.Set(ctx, "jobs", "backup", job)
+```
+
+It is a `store.Store`, without `Update` and paging. It needs no disk and no address of its own, and connects to the port that the members use already. A member can use one as well, to write while it does not lead.
+
+- **Every call goes to the leader.** The client finds it, and looks again when it changes. Reads return the latest state.
+- **Without a leader, calls wait** until there is one or `ctx` ends. Give them a context with a timeout.
+- **A write whose connection breaks returns `ErrUncertain`**, and is not repeated. The client repeats only what certainly had no effect.
+- **`SetFn` may run your function more than once.** It runs in your process, and starts over if the value has changed meanwhile.
+- **A watch survives a change of the leader.** It then sends what changed in between, deletes included. Several changes of a key may arrive as one: a key deleted and created again arrives as an update, or not at all if `WithEventTypes` leaves updates out. For this, the client fetches the whole kind each time it connects, and keeps a copy of it. It can hold two events more than `WithBufferSize` says.
+
+A node that disappears without closing its connections is noticed after about 5 seconds.
+
+For errors of your validators to reach the client in a form that `errors.Is` recognizes, set `Errors` to the same list in `Config` and `ClientConfig`.
+
 ## When nodes fail
 
 | Failure | 3 nodes | 5 nodes |
@@ -122,6 +151,19 @@ Anything that can connect to the port can take part in the cluster. Unless the n
     ClientAuth:   tls.RequireAndVerifyClientCert,
 }
 ```
+
+This also lets a [client](#clients) act as a member. To prevent that, give the members certificates you can tell apart, and check them:
+
+```go
+Allow: func(r raft.Role, cs tls.ConnectionState) error {
+    if r == raft.RoleMember && !slices.Contains(cs.PeerCertificates[0].DNSNames, "raft-member") {
+        return errors.New("not a member")
+    }
+    return nil
+},
+```
+
+A client that is allowed can read and write everything.
 
 ## Differences from other stores
 

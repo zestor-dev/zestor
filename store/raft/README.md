@@ -11,6 +11,9 @@ go get github.com/zestor-dev/zestor/store/raft
 The [documentation](https://docs.zestor.dev/docs/implementations/raft/) covers
 configuration, leadership, consistency, and what happens when nodes fail.
 
+Processes that are not members use the store through `raft.Dial`, which finds
+the leader and follows it.
+
 [examples/cluster](examples/cluster/main.go) runs three nodes in one process,
 and stops the leader:
 
@@ -40,7 +43,8 @@ partitions, loses, delays, and repeats calls. It also restarts, removes, and
 adds nodes, wipes their disks, and makes disks fail or hang. A linearizability
 checker verifies the history, and watchers on every node check their events.
 `TestChaosTCP` does the same with files and sockets, with and without TLS,
-through proxies that reset, stall, and corrupt connections. `TestKillAndFreeze`
+through proxies that reset, stall, and corrupt connections, and with clients
+that write and watch meanwhile. `TestKillAndFreeze`
 uses real processes with SIGKILL, SIGSTOP, and full disks.
 
 `FuzzOperations` compares random programs with gomap, and with a replica that

@@ -308,7 +308,7 @@ func FuzzConnection(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	m := newMux(ln, nil, self)
+	m := newMux(ln, nil, self, nil)
 	f.Cleanup(func() { _ = m.Close() })
 	m.handle(func(q message) answer { return answer{ID: q.ID} })
 	f.Fuzz(func(t *testing.T, b []byte) {
