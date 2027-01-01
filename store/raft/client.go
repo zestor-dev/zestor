@@ -547,6 +547,9 @@ func (w *watch[T]) open() (source[T], error) {
 		if err != nil {
 			stop()
 			cancel()
+			if w.c.base.Err() != nil {
+				return store.ErrClosed // and not that ctx, which Close ended, was cancelled
+			}
 			return err
 		}
 		in = source[T]{ch: ch, state: int(ctx.Value(callKey{}).(*call).replay.Load()), end: func() { stop(); cancel() }}
