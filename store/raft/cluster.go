@@ -315,9 +315,11 @@ func (s *Store[T]) greet(ctx context.Context) {
 					term: res.term, ctx: lctx, cancel: cancel,
 					given: map[any]lead{},
 				}
+				s.renewAll()
 				s.leadChanged()
 				l := s.lead
 				s.checks.Go(func() { s.checkLead(l) })
+				s.checks.Go(func() { s.expire(l) })
 			}
 			return
 		}

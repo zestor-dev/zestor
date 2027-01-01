@@ -382,7 +382,7 @@ func (c *simCluster[T]) converge() map[string]map[string][]byte {
 		want := l.state()
 		same := true
 		for i, s := range c.all() {
-			if got := s.state(); !reflect.DeepEqual(got, want) {
+			if got := s.state(); !reflect.DeepEqual(got, want) || !reflect.DeepEqual(s.locks(), l.locks()) {
 				same = false
 				last = fmt.Sprintf("node %d (err %v) has %d kinds, the leader %d", i, s.Err(), len(got), len(want))
 			}

@@ -257,6 +257,9 @@ func FuzzApplyAnything(f *testing.F) {
 	x, y := []byte(`{"n":1}`), []byte(`{"n":2}`)
 	f.Add(command{Ops: []op{{Kind: "k", Key: "a", Raw: x}, {Kind: "k", Key: "a", Del: true}, {Kind: "k", Key: "a", Raw: y}}}.encode(), false)
 	f.Add(command{Term: 9, Ops: []op{{Kind: "k", Key: "b", Raw: y}, {Kind: "l", Key: "a", Raw: []byte("{")}}}.encode(), true)
+	f.Add(command{Session: 2, Seq: 1, Ops: []op{{Kind: "k", Key: "b", Raw: y}, {Kind: "k", Key: "c", Del: true}}}.encode(), false)
+	f.Add(command{Open: time.Second}.encode(), false)
+	f.Add(command{End: []uint64{2}, Sessions: []saved{{ID: 7, Codes: []byte{1}}}, Ops: []op{{Kind: "k", Key: "b", Raw: y, Owner: 7}}}.encode(), true)
 	f.Add(command{Ops: []op{{Kind: "", Key: "b", Raw: y}, {Kind: "k", Key: "b", Del: true}}}.encode(), true)
 	f.Fuzz(func(t *testing.T, b []byte, snap bool) {
 		start := command{Ops: []op{{Kind: "k", Key: "a", Raw: x}, {Kind: "k", Key: "b", Raw: y}, {Kind: "l", Key: "a", Raw: x}}}

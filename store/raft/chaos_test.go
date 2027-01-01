@@ -476,6 +476,12 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 			}
 		})
 	}
+	var locks rivals
+	if c.boot != nil {
+		for range 4 {
+			load.Go(func() { locks.compete(t, c.dial(), time.Duration(1000+rand.IntN(3000))*time.Millisecond, stop) })
+		}
+	}
 	// Money moves between accounts; every node must always show the same total.
 	load.Go(func() {
 		for {
@@ -746,7 +752,7 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 	final := c.converge()
 	settled := time.Since(ended)
 	defer func() {
-		t.Logf("clients: %d ops ok, %d unknown", clientOK.Load(), clientUnknown.Load())
+		t.Logf("clients: %d ops ok, %d unknown; %d locks taken, %d sessions", clientOK.Load(), clientUnknown.Load(), locks.locked.Load(), locks.ended.Load())
 	}()
 	for i, s := range c.all() { // what readers see is what the encoded state says
 		for kind, m := range final {

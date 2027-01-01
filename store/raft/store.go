@@ -9,7 +9,8 @@
 // enough. A node that lost its directory is replaced by the leader without
 // help, as long as the others are a majority of the members.
 //
-// Processes that are not members use the store through a Client, see Dial.
+// Processes that are not members use the store through a Client, see Dial. A
+// Client can also hold locks, see Session.
 package raft
 
 import (
@@ -85,13 +86,17 @@ type Store[T any] struct {
 	life   sync.RWMutex // held shared by writes, so that Close waits for them
 	closed bool
 
-	mu     sync.Mutex
-	raw    map[string]map[string][]byte // encoded values; written by the FSM only
-	index  uint64                       // last entry applied
-	lead   *leadership                  // nil unless leading and caught up
-	leadCh chan struct{}                // closed and replaced when lead changes
-	turns  map[string]chan struct{}     // by host, held while a member is asked for its term
-	failed error                        // why this node stopped applying
+	mu    sync.Mutex
+	raw   map[string]map[string][]byte // encoded values; written by the FSM only
+	index uint64                       // last entry applied
+	// Sessions by the index of the entry that started them, and the one that
+	// each lock belongs to. Written by the FSM only, but for the leader's part.
+	sessions map[uint64]*session
+	owner    map[id]uint64
+	lead     *leadership              // nil unless leading and caught up
+	leadCh   chan struct{}            // closed and replaced when lead changes
+	turns    map[string]chan struct{} // by host, held while a member is asked for its term
+	failed   error                    // why this node stopped applying
 
 	regreet chan struct{} // a leadership transfer failed: resume leading
 	done    chan struct{}
@@ -124,6 +129,8 @@ type result[T any] struct {
 	set     store.SetResult
 	existed bool
 	prev    T
+	index   uint64
+	codes   []byte // of the operations of a session
 	err     error
 }
 
@@ -163,7 +170,7 @@ type fsm[T any] struct{ s *Store[T] }
 
 func (f fsm[T]) Apply(l *raft.Log) any {
 	s := f.s
-	res := result[T]{term: l.Term}
+	res := result[T]{term: l.Term, index: l.Index}
 	defer func() { s.mu.Lock(); s.index = max(s.index, l.Index); s.mu.Unlock() }()
 	if res.err = s.Err(); res.err != nil {
 		return res
@@ -180,7 +187,19 @@ func (f fsm[T]) Apply(l *raft.Log) any {
 		res.err = ErrNotLeader // computed from a state that is no longer the latest
 		return res
 	}
-	if err := s.apply(c.Ops, c.Term != 0, &res); err != nil {
+	switch {
+	case c.Open > 0:
+		s.applyOpen(l.Index, c.Open)
+	case c.Session != 0:
+		err = s.applyLocks(c, &res)
+	case len(c.End) > 0:
+		err = s.applyEnd(c.End)
+	default:
+		if res.err = s.locked(c.Ops); res.err == nil {
+			err = s.apply(c.Ops, c.Term != 0, &res)
+		}
+	}
+	if err != nil {
 		res.err = s.fail(fmt.Errorf("entry %d: %w", l.Index, err))
 	}
 	return res
@@ -258,6 +277,9 @@ func (s *Store[T]) apply(ops []op, decided bool, res *result[T]) error {
 type snapshot struct {
 	index uint64
 	raw   map[string]map[string][]byte
+
+	owner    map[id]uint64
+	sessions []saved
 }
 
 func (f fsm[T]) Snapshot() (raft.FSMSnapshot, error) {
@@ -272,17 +294,17 @@ func (f fsm[T]) Snapshot() (raft.FSMSnapshot, error) {
 	for k, m := range s.raw {
 		c[k] = maps.Clone(m)
 	}
-	return snapshot{s.index, c}, nil
+	return snapshot{s.index, c, maps.Clone(s.owner), s.savedSessions()}, nil
 }
 
 func (p snapshot) Release() {}
 
 // Persist writes the state as one command, in key order. Term holds the index.
 func (p snapshot) Persist(sink raft.SnapshotSink) error {
-	c := command{Term: p.index}
+	c := command{Term: p.index, Sessions: p.sessions}
 	for _, kind := range slices.Sorted(maps.Keys(p.raw)) {
 		for _, key := range slices.Sorted(maps.Keys(p.raw[kind])) {
-			c.Ops = append(c.Ops, op{Kind: kind, Key: key, Raw: p.raw[kind][key]})
+			c.Ops = append(c.Ops, op{Kind: kind, Key: key, Raw: p.raw[kind][key], Owner: p.owner[id{kind, key}]})
 		}
 	}
 	if _, err := sink.Write(c.encode()); err != nil {
@@ -331,13 +353,14 @@ func (f fsm[T]) Restore(rc io.ReadCloser) error {
 		}
 	}
 	s.mu.Unlock()
-	slices.SortFunc(ops, func(a, b op) int { return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Key, b.Key)) })
+	sortOps(ops)
 	var res result[T]
 	if err := s.apply(append(ops, c.Ops...), false, &res); err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
 	s.mu.Lock()
 	s.index = c.Term
+	s.restoreSessions(c)
 	s.mu.Unlock()
 	return nil
 }
@@ -474,7 +497,7 @@ func (s *Store[T]) prepare(kind string, v T) ([]byte, error) {
 	return raw, nil
 }
 
-func (s *Store[T]) write(ctx context.Context, ops ...op) result[T] {
+func (s *Store[T]) write(ctx context.Context, c command) result[T] {
 	if err := s.enter(ctx); err != nil {
 		return result[T]{err: err}
 	}
@@ -486,7 +509,7 @@ func (s *Store[T]) write(ctx context.Context, ops ...op) result[T] {
 		s.life.RUnlock()
 		return result[T]{err: err}
 	}
-	return s.propose(ctx, command{Ops: ops}, func() { s.ops.Release(1); s.life.RUnlock() })
+	return s.propose(ctx, c, func() { s.ops.Release(1); s.life.RUnlock() })
 }
 
 func (s *Store[T]) Set(ctx context.Context, kind, key string, v T) (store.SetResult, error) {
@@ -516,7 +539,7 @@ func (s *Store[T]) Set(ctx context.Context, kind, key string, v T) (store.SetRes
 	if err != nil {
 		return store.SetUnchanged, err
 	}
-	res := s.write(ctx, op{Kind: kind, Key: key, Raw: raw})
+	res := s.write(ctx, command{Ops: []op{{Kind: kind, Key: key, Raw: raw}}})
 	return res.set, res.err
 }
 
@@ -561,7 +584,7 @@ func (s *Store[T]) SetMany(ctx context.Context, kind string, vals map[string]T) 
 		s.life.RUnlock()
 		return nil
 	}
-	return s.write(ctx, ops...).err
+	return s.write(ctx, command{Ops: ops}).err
 }
 
 func (s *Store[T]) Delete(ctx context.Context, kind, key string) (bool, T, error) {
@@ -569,7 +592,7 @@ func (s *Store[T]) Delete(ctx context.Context, kind, key string) (bool, T, error
 		var zero T
 		return false, zero, store.ErrKindRequired
 	}
-	res := s.write(ctx, op{Kind: kind, Key: key, Del: true})
+	res := s.write(ctx, command{Ops: []op{{Kind: kind, Key: key, Del: true}}})
 	return res.existed, res.prev, res.err
 }
 
@@ -735,6 +758,7 @@ func newStore[T any](o store.StoreOptions[T], c codec.Codec) *Store[T] {
 		stopServing: func() {},
 		backend:     mem.(backend[T]), codec: c, validate: o.ValidateFns, compare: o.CompareFn,
 		ops: semaphore.NewWeighted(exclusive), admitting: semaphore.NewWeighted(1),
+		sessions: map[uint64]*session{}, owner: map[id]uint64{},
 		raw: map[string]map[string][]byte{}, turns: map[string]chan struct{}{}, leadCh: make(chan struct{}), regreet: make(chan struct{}, 1), opened: make(chan struct{}), done: make(chan struct{}), down: make(chan struct{}),
 	}
 	s.confirms.ask, s.asks.ask = s.confirmNow, s.askLeader

@@ -896,6 +896,7 @@ func TestUpdatePanicReleasesTheStore(t *testing.T) {
 // ---- encoding
 
 func FuzzDecodeCommand(f *testing.F) {
+	f.Add(command{Session: 4, Seq: 5, Open: 6, End: []uint64{7, 8}, Sessions: []saved{{9, 10, 11, []byte{1}}}, Ops: []op{{Kind: "k", Key: "a", Raw: []byte("x"), Owner: 9}}}.encode())
 	f.Add(command{Term: 3, Ops: []op{{Kind: "k", Key: "a", Raw: []byte("x")}, {Kind: "k", Key: "b", Del: true}}}.encode())
 	f.Add([]byte{1, 0, 255, 255, 255, 255, 15})
 	f.Fuzz(func(t *testing.T, b []byte) {

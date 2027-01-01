@@ -21,8 +21,8 @@ import (
 )
 
 // This is what a node does for clients, see Dial. Their connections carry
-// HTTP/2 with the protocol of the remote package, and one more request, which
-// asks whether the node leads.
+// HTTP/2 with the protocol of the remote package, and two more requests: one asks
+// whether the node leads, the other is about sessions, see session.go.
 
 const (
 	leaderPath = "/leader"
@@ -38,7 +38,7 @@ type place struct {
 
 // remoteErrors are the errors that a client can tell apart.
 func remoteErrors(own []error) remote.Option {
-	return remote.WithErrors(append([]error{ErrNotLeader, ErrUncertain, ErrTooLarge}, own...)...)
+	return remote.WithErrors(append([]error{ErrNotLeader, ErrUncertain, ErrTooLarge, ErrLocked}, own...)...)
 }
 
 func h2() *http.Protocols {
@@ -60,6 +60,7 @@ func (s *Store[T]) serveClients(l net.Listener, c Config, out io.Writer) (stop f
 		}
 		_ = json.NewEncoder(w).Encode(p)
 	})
+	m.HandleFunc(sessionPath, s.handleSession(lockErrors(c.Errors)))
 	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), headerKey{}, w.Header())))
 	})

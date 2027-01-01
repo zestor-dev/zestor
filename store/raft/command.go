@@ -1,9 +1,11 @@
 package raft
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // op is one write. Values are kept encoded, so a node that runs an older T
@@ -12,13 +14,24 @@ type op struct {
 	Kind, Key string
 	Raw       []byte
 	Del       bool
+	Owner     uint64 // the session it belongs to; in snapshots only
 }
+
+// size is what the op takes at most when it is encoded.
+func (o op) size() int { return len(o.Kind) + len(o.Key) + len(o.Raw) + 32 }
 
 // command is one log entry: writes that are applied together. No ops at all is
 // how a new leader learns that it has applied everything before its term.
 type command struct {
 	Term uint64 // if set, apply only when the entry was logged in this term
 	Ops  []op
+
+	// See session.go. At most one of the first three is used.
+	Session  uint64        // Ops are of this session
+	Open     time.Duration // starts a session with this TTL, and the index of the entry as its ID
+	End      []uint64      // ends these sessions
+	Seq      uint64        // number of Ops within Session
+	Sessions []saved       // in snapshots only
 }
 
 const formatVersion = 1
@@ -30,19 +43,34 @@ func appendBytes[S string | []byte](b []byte, s S) []byte {
 }
 
 func (c command) encode() []byte {
-	n := 32
+	n := 64 + 10*len(c.End)
 	for _, o := range c.Ops {
-		n += len(o.Kind) + len(o.Key) + len(o.Raw) + 16
+		n += o.size()
 	}
 	b := append(make([]byte, 0, n), formatVersion)
-	b = binary.AppendUvarint(b, c.Term)
+	for _, v := range []uint64{c.Term, c.Session, c.Seq, uint64(c.Open), uint64(len(c.End))} {
+		b = binary.AppendUvarint(b, v)
+	}
+	for _, v := range c.End {
+		b = binary.AppendUvarint(b, v)
+	}
+	b = binary.AppendUvarint(b, uint64(len(c.Sessions)))
+	for _, s := range c.Sessions {
+		b = binary.AppendUvarint(b, s.ID)
+		b = binary.AppendUvarint(b, s.Seq)
+		b = binary.AppendUvarint(b, uint64(s.TTL))
+		b = appendBytes(b, s.Codes)
+	}
 	b = binary.AppendUvarint(b, uint64(len(c.Ops)))
 	for _, o := range c.Ops {
-		flag := byte(0)
-		if o.Del {
-			flag = 1
+		switch {
+		case o.Del:
+			b = append(b, 1)
+		case o.Owner != 0:
+			b = binary.AppendUvarint(append(b, 2), o.Owner)
+		default:
+			b = append(b, 0)
 		}
-		b = append(b, flag)
 		b = appendBytes(b, o.Kind)
 		b = appendBytes(b, o.Key)
 		if !o.Del {
@@ -93,13 +121,21 @@ func decodeCommand(b []byte) (command, error) {
 	if v := r.byte(); v != formatVersion {
 		return command{}, fmt.Errorf("%w: version %d", errCorrupt, v)
 	}
-	c := command{Term: r.uvarint()}
+	c := command{Term: r.uvarint(), Session: r.uvarint(), Seq: r.uvarint(), Open: time.Duration(r.uvarint())}
+	for n := r.uvarint(); n > 0 && r.err == nil; n-- {
+		c.End = append(c.End, r.uvarint())
+	}
+	for n := r.uvarint(); n > 0 && r.err == nil; n-- {
+		c.Sessions = append(c.Sessions, saved{ID: r.uvarint(), Seq: r.uvarint(), TTL: time.Duration(r.uvarint()), Codes: bytes.Clone(r.bytes())})
+	}
 	for n := r.uvarint(); n > 0 && r.err == nil; n-- {
 		o := op{}
 		switch r.byte() {
 		case 0:
 		case 1:
 			o.Del = true
+		case 2:
+			o.Owner = r.uvarint()
 		default:
 			return command{}, errCorrupt
 		}

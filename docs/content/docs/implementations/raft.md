@@ -120,6 +120,40 @@ A node that disappears without closing its connections is noticed after about 5 
 
 For errors of your validators to reach the client in a form that `errors.Is` recognizes, set `Errors` to the same list in `Config` and `ClientConfig`.
 
+## Locks
+
+A client can hold locks that disappear by themselves when its process does. They belong to a session, and one session is enough for all locks of a process:
+
+```go
+ses, err := c.Session(ctx, 10*time.Second)
+if err != nil {
+    return err
+}
+defer ses.Close(context.Background())
+
+ok, err := ses.TryLock(ctx, "locks", "backup", job)
+if err != nil {
+    return err
+}
+if ok {
+    runBackup(ses.Context()) // ends when the session, and so the lock, is lost
+}
+```
+
+A lock is an ordinary key with a value, so every node and client can `Get`, `List`, and `Watch` it. Until it is unlocked, or its session ends, nobody else can change it: other writes return `ErrLocked`.
+
+- **`TryLock` does not wait.** It returns `false` if another session holds the lock, or if the key exists already. To wait, watch the kind and try again when the key is deleted.
+- **Stop when `ses.Context()` ends.** Nobody else gets the locks until at least a quarter of the TTL later. Then start a new session and lock again.
+- **If a process dies**, its locks are deleted once the TTL has passed, or up to twice that if the leader changes at the same time. `Close` deletes them at once.
+- **A change of the leader keeps all locks**, if the TTL is well above the time it takes. Use 10 seconds or more with the default `Heartbeat`.
+- **Locks are cheap to keep.** A session sends one small message every quarter of the TTL, however many locks it has, and the nodes write nothing to disk for it. Many calls of `TryLock` at once share a log entry.
+
+The same works for a list of running instances: each locks a key with its name and address as the value, and the others watch the kind. Use `WithCoalescing` there, as all keys of a session are deleted at once.
+
+Members can use locks through a client of their own cluster.
+
+> As with `Lead`, a process that was suspended can believe for a moment that it still holds its locks. Locks also rely on clocks running at about the same speed, but not on them showing the same time.
+
 ## When nodes fail
 
 | Failure | 3 nodes | 5 nodes |

@@ -51,6 +51,7 @@ type Client[T any] struct {
 	codec codec.Codec
 	http  *http.Client
 	opts  []remote.Option
+	errs  []error
 	first []string        // members from the configuration
 	base  context.Context // ends with Close
 	stop  context.CancelFunc
@@ -96,7 +97,7 @@ func Dial[T any](c ClientConfig) (*Client[T], error) {
 		HTTP2: &http.HTTP2Config{SendPingTimeout: 2 * time.Second, PingTimeout: 3 * time.Second, WriteByteTimeout: 5 * time.Second},
 	}}}
 	return &Client[T]{
-		codec: c.Codec, http: hc, first: slices.Clone(c.Peers), base: base, stop: stop,
+		codec: c.Codec, http: hc, errs: slices.Clone(c.Errors), first: slices.Clone(c.Peers), base: base, stop: stop,
 		opts:  []remote.Option{remote.WithHTTPClient(hc), remoteErrors(c.Errors)},
 		nodes: map[string]*remote.Client[T]{},
 	}, nil
@@ -258,6 +259,7 @@ func (c *Client[T]) forget(host string) {
 
 // call is what the transport learns about one attempt.
 type call struct {
+	host   string
 	sent   atomic.Bool // a write may have reached the node
 	replay atomic.Int64
 }
@@ -314,7 +316,7 @@ func (c *Client[T]) do(ctx context.Context, fn func(ctx context.Context, n *remo
 		if err != nil {
 			return err
 		}
-		t := &call{}
+		t := &call{host: host}
 		again, err := c.sort(ctx, t, fn(context.WithValue(ctx, callKey{}, t), n))
 		if !again {
 			return err
