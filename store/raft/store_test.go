@@ -1292,9 +1292,13 @@ func TestWaitingWriteEndsWithItsContext(t *testing.T) {
 
 func TestDecodeRejects(t *testing.T) {
 	good := command{Term: 1, Ops: []op{{Kind: "k", Key: "a", Raw: []byte("x")}}}.encode()
+	change := func(i int, to byte) []byte { b := slices.Clone(good); b[i] = to; return b }
+	if good[8] != 0 || good[9] != 1 {
+		t.Fatalf("the format changed: %v", good)
+	}
 	for name, b := range map[string][]byte{
 		"empty": {}, "version": append([]byte{9}, good[1:]...), "cut": good[:len(good)-1],
-		"trailing": append(slices.Clone(good), 0), "flag": {1, 0, 1, 7}, "length": {1, 0, 1, 0, 200, 1},
+		"trailing": append(slices.Clone(good), 0), "flag": change(8, 7), "length": change(9, 200),
 	} {
 		if _, err := decodeCommand(b); !errors.Is(err, errCorrupt) {
 			t.Errorf("%s: %v", name, err)

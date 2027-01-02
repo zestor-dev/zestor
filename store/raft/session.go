@@ -315,6 +315,9 @@ type lockOp struct {
 type sessionAnswer struct {
 	ID    uint64 `json:",omitempty"`
 	Ended bool   `json:",omitempty"`
+	// Most is how many bytes of operations fit into one entry, told when a
+	// session is opened.
+	Most int `json:",omitempty"`
 	// Retry is set if the question should be asked again, maybe of another node.
 	Retry string `json:",omitempty"`
 	// Results can be fewer than the operations, which are then to be sent again
@@ -331,7 +334,9 @@ type lockResult struct {
 func (s *Store[T]) handleSession(known []error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var q sessionCall
-		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, int64(2*s.maxEntry+1<<20))).Decode(&q)
+		// Values are a third larger in JSON, and names up to six times. This is
+		// enough for any batch, so what exceeds it is a single operation.
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, int64(2*s.maxEntry+8*maxBatchBytes))).Decode(&q)
 		var big *http.MaxBytesError
 		switch {
 		case errors.As(err, &big):
@@ -362,7 +367,7 @@ func (s *Store[T]) session(ctx context.Context, q sessionCall, known []error) (a
 			return a, ErrSessionEnded
 		}
 		res := s.write(ctx, command{Open: q.TTL})
-		return sessionAnswer{ID: res.index}, res.err
+		return sessionAnswer{ID: res.index, Most: s.maxEntry}, res.err
 	}
 	if err := s.canWrite(ctx); err != nil {
 		return a, err
