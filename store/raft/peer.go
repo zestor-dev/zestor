@@ -50,6 +50,14 @@ func hostOf(a raft.ServerAddress) string {
 	return host
 }
 
+// sameNode tells whether both addresses are of a node with the same data, which
+// may have moved to another host.
+func sameNode(a, b raft.ServerAddress) bool {
+	_, x, _ := strings.Cut(string(a), "#")
+	_, y, _ := strings.Cut(string(b), "#")
+	return x == y
+}
+
 // message is a question from one node to another, outside of raft.
 type message struct {
 	Op string // probe, join, or sync
@@ -246,7 +254,7 @@ func (s *Store[T]) confirmLead(l *leadership, limit time.Duration) (uint64, erro
 	members := s.members()
 	votes := make(chan bool, len(members))
 	for _, m := range members {
-		if m.Address == s.addr {
+		if string(m.ID) == s.id && sameNode(m.Address, s.addr) { // maybe under the address it had before
 			// It may have voted for another leader, and only hear of it as such
 			// in a moment.
 			votes <- s.r.CurrentTerm() <= l.term
@@ -308,7 +316,7 @@ func (s *Store[T]) probe(ctx context.Context, host string) (answer, error) {
 
 // admit makes the node now at host the member called id. A member of that name
 // with another identity has lost its data; it is removed first, as raft can
-// only change one member at a time.
+// only change one member at a time. One that only moved gets its new address.
 func (s *Store[T]) admit(ctx context.Context, id, host string) error {
 	if err := s.admitting.Acquire(ctx, 1); err != nil {
 		return err
@@ -337,6 +345,9 @@ func (s *Store[T]) admit(ctx context.Context, id, host string) error {
 				return s.notLeader()
 			}
 			return err
+		}
+		if sameNode(m.Address, raft.ServerAddress(a.Addr)) {
+			break
 		}
 		if err := s.RemovePeer(ctx, id); err != nil {
 			return err

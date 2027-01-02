@@ -367,6 +367,21 @@ func (c *simCluster[T]) follower() (int, *Store[T]) {
 	return i, c.all()[i]
 }
 
+// prepare writes what a test starts with, again if the leader changes meanwhile.
+func (c *simCluster[T]) prepare(write func(l *Store[T]) error) {
+	c.t.Helper()
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		_, l := c.leader()
+		err := write(l)
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, ErrUncertain) && !errors.Is(err, ErrNotLeader) || time.Now().After(end) {
+			c.t.Fatal(err)
+		}
+	}
+}
+
 func ctxT(t testing.TB, d time.Duration) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	t.Cleanup(cancel)
