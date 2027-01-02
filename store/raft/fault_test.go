@@ -53,10 +53,11 @@ func (f *flaky) DeleteRange(a, b uint64) error {
 		return errDisk
 	}
 	last, _ := f.LastIndex()
+	err := f.InmemStore.DeleteRange(a, b)
 	if f.afterCut.Load() && b == last {
-		f.logs.Store(true)
+		f.logs.Store(true) // only now, as a test waits for it to look at the log
 	}
-	return f.InmemStore.DeleteRange(a, b)
+	return err
 }
 func (f *flaky) Set(k, v []byte) error {
 	f.wait()

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
@@ -321,13 +322,42 @@ func TestLockExpires(t *testing.T) {
 			}
 			free := time.Now()
 			t.Logf("context ended after %v, lock free after %v", ended.Sub(start), free.Sub(start))
-			if free.Sub(ended) < ttl/8 || free.Sub(start) > ttl+ttl/2 {
+			// The end has to be stored, which can take seconds on a busy disk. See
+			// TestSessionEndsOnTime.
+			if free.Sub(ended) < ttl/8 || free.Sub(start) > 5*ttl {
 				t.Error("too early or too late")
 			}
 			if ok, err := b.TryLock(ctxT(t, 5*time.Second), "k", "a", V{}); !ok || err != nil {
 				t.Error(ok, err)
 			}
 		})
+	}
+}
+
+// The leader ends a session when its time is over, without a disk in the way.
+func TestSessionEndsOnTime(t *testing.T) {
+	t.Parallel()
+	c := newSim(t, 1, none(), Config{})
+	_, l := c.leader()
+	ctx := ctxT(t, 20*time.Second)
+	for _, ttl := range []time.Duration{minTTL, 2500 * time.Millisecond} {
+		start := time.Now()
+		res := l.write(ctx, command{Open: ttl})
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		opened := time.Now()
+		for there := true; there; time.Sleep(time.Millisecond) {
+			if ctx.Err() != nil {
+				t.Fatal("it goes on")
+			}
+			l.mu.Lock()
+			_, there = l.sessions[res.index]
+			l.mu.Unlock()
+		}
+		if time.Since(start) < ttl || time.Since(opened) > ttl+700*time.Millisecond {
+			t.Errorf("a TTL of %v lasted %v", ttl, time.Since(opened))
+		}
 	}
 }
 
@@ -723,7 +753,7 @@ func TestSessionRequests(t *testing.T) {
 	}
 	// Rubbish is answered, and does no harm.
 	hc := c.dial().http
-	for _, body := range []string{"", "{", strings.Repeat("[", 3<<20)} {
+	for _, body := range []string{"", "{", strings.Repeat(" ", 10<<20)} {
 		resp, err := hc.Post("http://"+c.cfg.Peers[addr(0)]+sessionPath, "", strings.NewReader(body))
 		if err != nil {
 			continue // it may hang up on a large one
@@ -935,4 +965,203 @@ func BenchmarkLock(b *testing.B) {
 		}
 		wg.Wait()
 	})
+}
+
+// Batches follow the limit of the members: with a small one, many locks at once
+// are neither refused, nor sent over and over to have a few taken at a time.
+func TestLockBatchesWithASmallLimit(t *testing.T) {
+	t.Parallel()
+	const limit = 20_000
+	c, _ := newTCP(t, 1, nil, Config{MaxEntry: limit}, none())
+	c.leader()
+	cl := c.dial()
+	var sent atomic.Int64
+	cl.http.Transport = &answers{RoundTripper: cl.http.Transport, edit: func(_ int, r *http.Request, next func() (*http.Response, error)) (*http.Response, error) {
+		sent.Add(r.ContentLength)
+		return next()
+	}}
+	s := newSession(t, cl, 30*time.Second)
+	ctx := ctxT(t, 60*time.Second)
+	const n, size = 1500, 1500
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			if ok, err := s.TryLock(ctx, "k", fmt.Sprint(i), V{Name: strings.Repeat("x", size)}); !ok || err != nil {
+				t.Error(ok, err)
+			}
+		})
+	}
+	wg.Wait()
+	if got, err := cl.Count(ctx, "k"); got != n || err != nil {
+		t.Error(got, err)
+	}
+	if most := int64(3 * n * size); sent.Load() > most {
+		t.Errorf("sent %d bytes, want at most %d", sent.Load(), most)
+	}
+	// One that no request can carry.
+	if ok, err := s.TryLock(ctx, "k", "big", V{Name: strings.Repeat("x", 10<<20)}); ok || !errors.Is(err, ErrTooLarge) {
+		t.Error(ok, err)
+	}
+}
+
+// answers lets a test interfere with the questions about sessions. They are
+// counted from 1.
+type answers struct {
+	http.RoundTripper
+	n    atomic.Int64
+	edit func(n int, r *http.Request, next func() (*http.Response, error)) (*http.Response, error)
+}
+
+func (a *answers) RoundTrip(r *http.Request) (*http.Response, error) {
+	next := func() (*http.Response, error) { return a.RoundTripper.RoundTrip(r) }
+	if r.URL.Path != sessionPath {
+		return next()
+	}
+	return a.edit(int(a.n.Add(1)), r, next)
+}
+
+// Every answer is lost at first, after the node did what was asked, in all the
+// ways there are. It is asked again, and nothing is done twice.
+func TestLostAnswers(t *testing.T) {
+	t.Parallel()
+	c, _ := newTCP(t, 1, nil, Config{}, none())
+	_, l := c.leader()
+	cl := c.dial()
+	ctx := ctxT(t, 30*time.Second)
+	body := func(s string) io.ReadCloser { return io.NopCloser(strings.NewReader(s)) }
+	lost := []func(*http.Response) (*http.Response, error){
+		func(*http.Response) (*http.Response, error) { return nil, errors.New("broken") },
+		func(r *http.Response) (*http.Response, error) { r.StatusCode, r.Status = 503, "503"; return r, nil },
+		func(r *http.Response) (*http.Response, error) { r.Body = body(`{"Results":[`); return r, nil },
+		func(r *http.Response) (*http.Response, error) { r.Body = body(`{"Retry":"busy"}`); return r, nil },
+	}
+	cl.http.Transport = &answers{RoundTripper: cl.http.Transport, edit: func(n int, _ *http.Request, next func() (*http.Response, error)) (*http.Response, error) {
+		resp, err := next()
+		if k := n % (len(lost) + 1); k > 0 && err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			return lost[k-1](resp)
+		}
+		return resp, err
+	}}
+	s := newSession(t, cl, time.Minute)
+	code := func(want byte, o lockOp) {
+		t.Helper()
+		if got, err := s.run(ctx, o); got != want || err != nil {
+			t.Errorf("%+v: %d, %v, want %d", o, got, err, want)
+		}
+	}
+	raw := []byte(`{}`)
+	for range 3 {
+		code(acquired, lockOp{Kind: "k", Key: "a", Raw: raw})
+		code(kept, lockOp{Kind: "k", Key: "a", Raw: raw})
+		code(released, lockOp{Kind: "k", Key: "a", Unlock: true})
+		code(notDone, lockOp{Kind: "k", Key: "a", Unlock: true})
+	}
+	code(acquired, lockOp{Kind: "k", Key: "a", Raw: raw})
+	if err := s.Close(ctx); err != nil {
+		t.Error(err)
+	}
+	if n, _ := l.Count(ctx, "k"); n != 0 {
+		t.Error("still locked")
+	}
+}
+
+func TestSessionThatDoesNotStart(t *testing.T) {
+	t.Parallel()
+	c, ps := newTCP(t, 1, nil, Config{}, none())
+	c.leader()
+	ctx := ctxT(t, 30*time.Second)
+
+	// Counted from when it was asked for, the first one is over on arrival.
+	slow := c.dial()
+	slow.http.Transport = &answers{RoundTripper: slow.http.Transport, edit: func(n int, _ *http.Request, next func() (*http.Response, error)) (*http.Response, error) {
+		resp, err := next()
+		if n == 1 {
+			time.Sleep(1600 * time.Millisecond)
+		}
+		return resp, err
+	}}
+	s := newSession(t, slow, 2*time.Second)
+	if ok, err := s.TryLock(ctx, "k", "a", V{}); !ok || err != nil {
+		t.Error(ok, err)
+	}
+	if n := slow.http.Transport.(*answers).n.Load(); n < 3 {
+		t.Errorf("%d questions: it used a session that was over", n)
+	}
+
+	cl := c.dial()
+	ended := &answers{RoundTripper: cl.http.Transport, edit: func(int, *http.Request, func() (*http.Response, error)) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"Ended":true}`))}, nil
+	}}
+	cl.http.Transport = ended
+	if _, err := cl.Session(ctx, time.Minute); !errors.Is(err, ErrSessionEnded) {
+		t.Error("a node that refuses the TTL:", err)
+	}
+	cl.http.Transport = ended.RoundTripper
+	ps[0].set(func() { ps[0].stall = true })
+	if _, err := cl.Session(ctxT(t, 200*time.Millisecond), time.Minute); !errors.Is(err, context.DeadlineExceeded) {
+		t.Error("no answer:", err)
+	}
+	over, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := cl.Session(over, time.Minute); !errors.Is(err, context.Canceled) {
+		t.Error(err)
+	}
+	// None of them is waited for.
+	within(t, 5*time.Second, "Close", func() { _ = cl.Close() })
+}
+
+// What is refused without asking a node.
+func TestLocksRefusedAtOnce(t *testing.T) {
+	t.Parallel()
+	c, _ := newTCP(t, 1, nil, Config{}, store.StoreOptions[V]{ValidateFns: map[string]store.ValidateFunc[V]{
+		"picky": func(V) error { return errRefuse },
+	}})
+	_, l := c.leader()
+	ctx := ctxT(t, 30*time.Second)
+	s := newSession(t, c.dial(errRefuse), time.Minute)
+	// Both would arrive as the same name.
+	for _, k := range []string{"\xff", "\xfe"} {
+		if ok, err := s.TryLock(ctx, "k", k, V{}); ok || !errors.Is(err, errNotUTF8) {
+			t.Errorf("key %q: %v, %v", k, ok, err)
+		}
+		if ok, err := s.Unlock(ctx, k, "a"); ok || !errors.Is(err, errNotUTF8) {
+			t.Errorf("kind %q: %v, %v", k, ok, err)
+		}
+	}
+	// Names that are longer in JSON arrive as they are.
+	odd := strings.Repeat("<\x01\"é", 200)
+	if ok, err := s.TryLock(ctx, "k", odd, V{}); !ok || err != nil {
+		t.Error(ok, err)
+	}
+	if _, ok, _ := l.Get(ctx, "k", odd); !ok {
+		t.Error("the lock has another name")
+	}
+	if ok, err := s.TryLock(ctx, "picky", "a", V{}); ok || err == nil || !strings.Contains(err.Error(), errRefuse.Error()) {
+		t.Error(ok, err)
+	}
+
+	funcs, err := Dial[func()](ClientConfig{Peers: []string{c.cfg.Peers[addr(0)]}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer funcs.Close()
+	f, err := funcs.Session(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.TryLock(ctx, "k", "f", func() {}); ok || err == nil {
+		t.Error("a value without an encoding:", ok, err)
+	}
+}
+
+// Only a leader that a majority confirms renews a session.
+func TestRenewElsewhere(t *testing.T) {
+	c := newSim(t, 3, none(), Config{})
+	ctx := ctxT(t, 20*time.Second)
+	_, f := c.follower()
+	if _, err := f.session(ctx, sessionCall{Do: "renew", ID: 1}, nil); !errors.Is(err, ErrNotLeader) {
+		t.Error(err)
+	}
 }

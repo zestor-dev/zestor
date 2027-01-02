@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zestor-dev/zestor/remote"
 	"github.com/zestor-dev/zestor/store"
@@ -28,6 +29,7 @@ type Session[T any] struct {
 	ctx  context.Context
 	stop context.CancelCauseFunc
 	over *time.Timer // stops the session unless it is renewed
+	most int         // bytes in a batch, unless a single operation is larger
 
 	mu      sync.Mutex
 	queue   []*lockCall
@@ -70,7 +72,7 @@ func (c *Client[T]) Session(ctx context.Context, ttl time.Duration) (*Session[T]
 		if left <= 0 {
 			continue // the answer took too long
 		}
-		s := &Session[T]{c: c, id: a.ID, ttl: ttl}
+		s := &Session[T]{c: c, id: a.ID, ttl: ttl, most: min(maxBatchBytes, a.Most)}
 		s.ctx, s.stop = context.WithCancelCause(ctx)
 		s.over = time.AfterFunc(left, func() { s.stop(ErrSessionEnded) })
 		go s.renew(sent)
@@ -194,12 +196,17 @@ func (s *Session[T]) Unlock(ctx context.Context, kind, key string) (bool, error)
 	return code != notDone, err
 }
 
+var errNotUTF8 = errors.New("raft: the kind and the key of a lock must be valid UTF-8")
+
 func (s *Session[T]) run(ctx context.Context, o lockOp) (byte, error) {
 	if o.Kind == "" {
 		return notDone, store.ErrKindRequired
 	}
 	if err := store.CheckName(o.Kind, o.Key); err != nil {
 		return notDone, err
+	}
+	if !utf8.ValidString(o.Kind) || !utf8.ValidString(o.Key) {
+		return notDone, errNotUTF8 // it would arrive as another name
 	}
 	if err := ctx.Err(); err != nil && !o.Unlock {
 		return notDone, err
@@ -272,7 +279,7 @@ func (s *Session[T]) batch() (b []*lockCall) {
 		if l.left && !l.Unlock {
 			continue // it was not sent yet
 		}
-		if size += len(l.Kind) + len(l.Key) + len(l.Raw); size > maxBatchBytes && len(b) > 0 {
+		if size += len(l.Kind) + len(l.Key) + len(l.Raw); size > s.most && len(b) > 0 {
 			break
 		}
 		b = append(b, l)
