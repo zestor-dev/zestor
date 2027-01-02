@@ -210,6 +210,55 @@ func TestMovedNode(t *testing.T) {
 	}
 }
 
+// A leader that was started with another address than the one in its log is
+// still itself, and counts its own vote. It can also put the address right.
+func TestMovedLeader(t *testing.T) {
+	ctx := ctxT(t, 40*time.Second)
+	p, dir := ports(t, 2), t.TempDir()
+	start := func(host string) *Store[V] {
+		t.Helper()
+		s, err := Open(Config{ID: "n0", Peers: map[string]string{"n0": host}, Dir: dir, Heartbeat: 300 * time.Millisecond}, none())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		if _, err := s.Lead(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := start(p["n0"])
+	if _, err := s.Set(ctx, "k", "a", V{N: 1}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+
+	s = start(p["n1"])
+	l := s.leading()
+	check := func(when string) {
+		t.Helper()
+		ctx := ctxT(t, 5*time.Second)
+		if err := s.Sync(ctx); err != nil {
+			t.Errorf("%s: Sync: %v", when, err)
+		}
+		c := dial(t, ClientConfig{Peers: []string{p["n1"]}})
+		if v, ok, err := c.Get(ctx, "k", "a"); v.N != 1 || !ok || err != nil {
+			t.Errorf("%s: Get: %v, %v, %v", when, v, ok, err)
+		}
+	}
+	check("moved")
+	if err := s.AddPeer(ctx, "n0", p["n1"]); err != nil {
+		t.Fatal("AddPeer at the new address: ", err)
+	}
+	if m := s.members(); len(m) != 1 || hostOf(m[0].Address) != p["n1"] {
+		t.Errorf("members %v, want one at %s", m, p["n1"])
+	}
+	if s.leading() != l {
+		t.Error("it stopped leading")
+	}
+	check("address put right")
+}
+
 // Clusters of one and two nodes are allowed too.
 func TestSmallClusters(t *testing.T) {
 	for n := 1; n <= 2; n++ {

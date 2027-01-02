@@ -450,10 +450,10 @@ func TestSilentConnections(t *testing.T) {
 	c, ps := newTCP(t, 3, nil, Config{Heartbeat: 500 * time.Millisecond}, none())
 	ctx := ctxT(t, 90*time.Second)
 	for i := range 3 {
-		_, l := c.leader()
-		if _, err := l.Set(ctx, "k", "a", V{N: i}); err != nil {
-			t.Fatal(err)
-		}
+		c.prepare(func(l *Store[V]) error {
+			_, err := l.Set(ctx, "k", "a", V{N: i})
+			return err
+		})
 		c.converge()
 		start := time.Now()
 		for _, p := range ps {
@@ -470,7 +470,7 @@ func TestSilentConnections(t *testing.T) {
 			}
 		}
 		wrote := time.Since(start)
-		_, l = c.leader()
+		_, l := c.leader()
 		if err := l.Ready(ctx); err != nil {
 			t.Fatal(err)
 		}

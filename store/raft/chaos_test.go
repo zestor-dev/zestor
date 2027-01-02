@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -331,18 +332,15 @@ var checks = make(chan struct{}, 2)
 func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 	n := len(c.nodes)
 	bg := context.Background()
-	_, l := c.leader()
 	const accounts = 5
 	bank := map[string]V{}
 	for i := range accounts {
 		bank[fmt.Sprint(i)] = V{N: 100}
 	}
-	if err := l.SetMany(bg, "bank", bank); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := l.Set(bg, "clock", "c", V{N: 1}); err != nil {
-		t.Fatal(err)
-	}
+	c.prepare(func(l *Store[V]) error {
+		_, err := l.Set(bg, "clock", "c", V{N: 1})
+		return cmp.Or(err, l.SetMany(bg, "bank", bank))
+	})
 	c.converge()
 
 	stop := make(chan struct{})
@@ -749,8 +747,25 @@ func chaos(t *testing.T, c *simCluster[V], faults map[string]fault) {
 	close(stop)
 	load.Wait()
 	idle := time.Since(ended)
-	final := c.converge()
+	c.converge()
 	settled := time.Since(ended)
+	// The locks that were left behind end too, and are not to do so below.
+	for end := time.Now().Add(20 * time.Second); c.boot != nil; time.Sleep(10 * time.Millisecond) {
+		_, l := c.leader()
+		l.mu.Lock()
+		left := len(l.sessions) + len(l.owner)
+		l.mu.Unlock()
+		if left == 0 {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("%d sessions and locks are left", left)
+		}
+	}
+	final := c.converge()
+	if n := len(final["lock"]); n > 0 {
+		t.Errorf("%d locks without an owner", n)
+	}
 	defer func() {
 		t.Logf("clients: %d ops ok, %d unknown; %d locks taken, %d sessions", clientOK.Load(), clientUnknown.Load(), locks.locked.Load(), locks.ended.Load())
 	}()

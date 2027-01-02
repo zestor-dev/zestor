@@ -30,6 +30,31 @@ then stops the next leader, which hands over first:
 go run ./examples/processes
 ```
 
+[examples/server](examples/server/main.go) is a single node that serves the store
+over HTTP. Run each in its own terminal:
+
+```sh
+PEERS=a=127.0.0.1:17981,b=127.0.0.1:17982,c=127.0.0.1:17983
+go run ./examples/server -id a -peers $PEERS -http 127.0.0.1:18081 -dir /tmp/server/a
+go run ./examples/server -id b -peers $PEERS -http 127.0.0.1:18082 -dir /tmp/server/b
+go run ./examples/server -id c -peers $PEERS -http 127.0.0.1:18083 -dir /tmp/server/c
+```
+
+Then use any of them. Values are in base64:
+
+```sh
+API=zestor.store.v1.StoreService
+call() { curl -sS "http://127.0.0.1:$1" -H 'Content-Type: application/json' -d "$2"; echo; }
+curl http://127.0.0.1:18081/status
+call 18082/$API/Set '{"kind":"users","key":"alice","value":"'$(printf '{"age":30}' | base64)'"}'
+call 18083/$API/Get '{"kind":"users","key":"alice"}'
+call 18081/$API/Keys '{"kind":"users"}'
+curl -N http://127.0.0.1:18083/watch/users # until interrupted
+```
+
+`-peers` names the members the first time only. Later, each node reads them from
+its directory.
+
 ## Tests
 
 ```sh
